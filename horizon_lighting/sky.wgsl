@@ -1,52 +1,49 @@
-struct CloudViewRay {
-    origin: vec3<f32>,
-    direction: vec3<f32>,
-}
-
-fn cloud_view_ray(unbobbed: vec3<f32>) -> CloudViewRay {
-    // Horizon sends an unbobbed direction to the sky stage. Frame.projection also
-    // includes the world pose. Recover the lens scale from its rotated row lengths.
-    let rows = transpose(frame.projection);
-    let lens = vec2<f32>(length(rows[0].xyz), length(rows[1].xyz));
-    let eye_h = frame.projection_inverse[2];
-    if min(lens.x, lens.y) <= 0.0001 || abs(eye_h.w) <= 0.0001 {
-        return CloudViewRay(frame.camera_position, unbobbed);
-    }
-    let view_ray = (frame.view * vec4<f32>(unbobbed, 0.0)).xyz;
-    let ndc = view_ray.xy * lens / max(-view_ray.z, 0.0001);
-    let eye = eye_h.xyz / eye_h.w;
-    let far = frame.projection_inverse * vec4<f32>(ndc, 0.0, 1.0);
-    let direction = frame.view_inverse * vec4<f32>(far.xyz - eye * far.w, 0.0);
-    let origin = (frame.view_inverse * vec4<f32>(eye, 1.0)).xyz + frame.camera_position;
-    return CloudViewRay(origin, safe_direction(direction.xyz));
-}
-
 fn sky(input: SkyInput) -> vec4<f32> {
-    if frame.dimension != 0 || frame.eye_in != 0u { return input.color; }
-    let engine_sky = input.color.rgb;
-    let sky_model = overworld_sky_radiance(input.direction);
+    if frame.dimension != 0 || frame.eye_in > 1u { return input.color; }
     let effects = clamp(max(frame.darkness, frame.blindness), 0.0, 1.0);
-    let twilight = smoothstep(-0.20, -0.08, frame.sun_direction.y) * (1.0 - twilight_daylight());
-    let model_weight = mix(mix(0.30, 0.72, daylight()), 1.0, max(twilight, overcast_weight())) * (1.0 - effects);
-    let cloud_ray = cloud_view_ray(input.direction);
-    let analytic = mix(engine_sky * (1.0 - twilight * (1.0 - effects)), sky_model, model_weight)
-        + solar_disk_and_glare(cloud_ray.direction) * (1.0 - effects);
+    if frame.eye_in == 1u {
+        // Only visible when the water surface lies inside the near clip
+        // plane. Actual water faces replace this with their own path length.
+        let near_hit = water_eye_offset() + input.direction * 0.05;
+        let water = submerged_sky(near_hit, frame.eye_light.y, vec3<f32>(0.0));
+        return vec4<f32>(mix(water, input.color.rgb, effects), input.color.a);
+    }
+    let base_sky = sky_backdrop(input.color.rgb, input.direction, effects);
+    // Skip solar glare and cloud marching well below the horizon.
+    if input.direction.y < -0.05 && frame.camera_position.y < CLOUD_L1_BASE
+        && dot(input.direction, frame.sun_direction) < 0.85 {
+        return vec4<f32>(base_sky, input.color.a);
+    }
+    // Horizon applies the walking pose to SkyInput (since #17974). Applying
+    // projection_inverse here a second time makes clouds sway against the
+    // horizon. True camera displacement still moves the layer intersections.
+    let analytic = base_sky + solar_disk_and_glare(input.direction) * (1.0 - effects);
     if !procedural_clouds || effects >= 1.0 { return vec4<f32>(analytic, input.color.a); }
-    return vec4<f32>(clouded_sky(analytic, cloud_ray.origin, cloud_ray.direction, 1.0 - effects), input.color.a);
+    return vec4<f32>(clouded_from_dome(analytic, frame.camera_position, input.direction,
+        1.0 - effects, CLOUD_SKY_STEPS), input.color.a);
 }
 
 fn solar_disk_and_glare(direction: vec3<f32>) -> vec3<f32> {
     let horizon = smoothstep(-0.017, 0.028, frame.sun_direction.y);
     let alignment = dot(direction, frame.sun_direction);
     if alignment < 0.88 || horizon <= 0.0 { return vec3<f32>(0.0); }
-    // A smooth angular profile carries the bright core into the surrounding glare.
+    // A finite photosphere with a soft limb. Keeping the core near white prevents
+    // the hue-preserving display curve turning its brightest point orange.
     let radius_squared = max(2.0 * (1.0 - alignment), 0.0);
-    let core = 12.0 * exp(-1000.0 * radius_squared);
-    let fringe = 3.2 * exp(-180.0 * radius_squared);
-    let halo = 0.85 * exp(-40.0 * radius_squared) * smoothstep(0.88, 0.95, alignment);
+    let radius = radius_squared / 0.00076;
+    let limb = radius * radius;
+    let core = 29.0 / (1.0 + limb * limb * limb);
+    let fringe = 1.98 * exp(-176.0 * radius_squared);
+    let halo = 0.72 * exp(-27.0 * radius_squared) * smoothstep(0.88, 0.95, alignment);
     let warm = sun_colour();
-    let core_colour = mix(vec3<f32>(1.0), warm, 0.58);
-    let halo_colour = mix(warm, twilight_sun_colour(), 0.35);
-    return (core_colour * core + warm * fringe + halo_colour * halo)
+    let dusk = 1.0 - smoothstep(0.025, 0.20, frame.sun_direction.y);
+    let core_colour = mix(vec3<f32>(1.0), warm, 0.004 + 0.26 * dusk);
+    let halo_colour = mix(vec3<f32>(1.0), twilight_sun_colour(), 0.22 + 0.64 * dusk);
+    // In heavy overcast diffuse transmission still lights the cloud deck but
+    // cannot carry a sharp image of the sun through it.
+    let storm = select(0.0, overcast_weight(), procedural_clouds);
+    // Preserve contrast across the limb even when the low sky itself is bright.
+    let veil = mix(1.0, 0.24, low_sun_air() * (1.0 - storm));
+    return (core_colour * core * (1.0 - storm) + halo_colour * (fringe + halo) * veil * (1.0 - 0.64 * storm))
         * horizon * mix(0.28, 1.0, twilight_daylight());
 }

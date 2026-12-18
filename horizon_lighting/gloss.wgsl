@@ -27,6 +27,26 @@ fn dry_light_response(id: u32) -> vec2<f32> {
     return vec2<f32>(0.060, 0.0);
 }
 
+// Relative gain in the broad return of a dry, rough surface. A sawn
+// board catches the light more readily than bark or earth. The existing
+// roughness, texture and shadow response still applies to the whole lobe.
+fn dry_sheen_weight(id: u32) -> f32 {
+    if id == 62u { return 1.35; } // planks
+    if id == 63u { return 0.38; } // bark and end grain
+    if id == 60u { return 0.55; } // rough stone
+    if id == 61u { return 0.16; } // dirt
+    if id == 41u { return 0.34; } // grass
+    return 0.0;
+}
+
+fn dry_sheen(ray: vec3<f32>, n: vec3<f32>, sun: vec3<f32>) -> f32 {
+    let face = max(dot(n, sun), 0.0);
+    let reflected = max(dot(ray, reflect(sun, n)), 0.0);
+    let band = smoothstep(0.46, 1.0, reflected);
+    let facing = smoothstep(0.0, 0.15, face) * (1.0 - smoothstep(0.48, 0.89, face));
+    return band * band * (0.44 + 0.56 * band * band) * facing;
+}
+
 fn surface_f0(base: vec3<f32>, metalness: f32) -> vec3<f32> {
     return mix(vec3<f32>(0.04), clamp(base, vec3<f32>(0.02), vec3<f32>(0.95)), metalness);
 }
@@ -35,7 +55,8 @@ const SURFACE_DATA_BASE: u32 = 0x00800000u;
 const BLOOM_EMISSIVE: u32 = 32u;
 const BLOOM_FOLIAGE: u32 = 64u;
 
-// The surface buffer preserves float bits. Store RGB8 F0, five bits of solar
+// The surface buffer preserves float bits. Store RGB8 F0 (pigment instead
+// for matte, non-emissive leaves with no SSR), five bits of solar
 // bloom and two flags. The bias and 30-step range keep the float finite
 // and normal. The sign still marks the rain coating.
 fn encode_surface_data(colour: vec3<f32>, wet: bool, emissive: bool, foliage: bool, solar_bloom: f32) -> f32 {
@@ -62,5 +83,7 @@ fn decode_f0(data: f32) -> vec3<f32> {
 }
 
 fn fresnel_schlick(f0: vec3<f32>, cosine: f32) -> vec3<f32> {
-    return f0 + (1.0 - f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
+    let t = 1.0 - clamp(cosine, 0.0, 1.0);
+    let t2 = t * t;
+    return f0 + (1.0 - f0) * (t2 * t2 * t);
 }

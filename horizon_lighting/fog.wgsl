@@ -13,6 +13,14 @@ fn air_height_integral(height: f32) -> f32 {
     return 0.5 * ramp * ramp + max(height - 1.0, 0.0);
 }
 
+// Fade into the horizon before chunk culling cuts a vertical edge across the
+// landscape. Use horizontal range here so a high lookout can still see below it.
+fn landscape_fade(position: vec3<f32>) -> f32 {
+    if frame.render_distance <= 0.0 { return 0.0; }
+    let reach = max(frame.render_distance, 48.0);
+    return smoothstep(0.51 * reach, 0.97 * reach, length(position.xz));
+}
+
 fn aerial_opacity(position: vec3<f32>) -> f32 {
     if aerial_perspective <= 0.0 || frame.dimension != 0 || frame.eye_in != 0u {
         return 0.0;
@@ -36,16 +44,34 @@ fn aerial_opacity(position: vec3<f32>) -> f32 {
     let path = (distance - AIR_CLEAR_RANGE) * smoothstep(AIR_CLEAR_RANGE, AIR_BLEND_RANGE, distance);
     // Slightly denser cool mist at night for an atmospheric hazy night landscape.
     let night_mist = (1.0 - daylight()) * moonlight_presence();
-    let optical_depth = density * path * aerial_perspective * mix(1.0, 1.38, night_mist) * sky_access;
-    return (1.0 - exp(-optical_depth)) * (1.0 - effects);
+    let low_sun = golden_hour() * sun_presence();
+    let drying = max(frame.wetness - frame.rain, 0.0);
+    let mist = 1.0 + 0.38 * night_mist + 0.52 * low_sun + 0.65 * overcast_weight()
+        + 0.27 * drying;
+    var optical_depth = density * path * mist;
+    // A high ridge can sit above the valley mist and still look through
+    // sunlit air. Forward scatter separates successive crowns at low sun,
+    // especially as the view approaches the sun's azimuth.
+    if low_sun > 0.0 {
+        let forward = smoothstep(0.24, 0.99, dot(position, frame.sun_direction) / distance);
+        let exposure = low_sun * (1.0 - overcast_weight()) * clear_weather();
+        let haze = (distance - AIR_CLEAR_RANGE) * smoothstep(AIR_CLEAR_RANGE, 52.0, distance);
+        let elevation = 1.0 - smoothstep(0.10, 0.65, abs(position.y) / distance);
+        optical_depth += haze * exposure * (0.0015 + 0.0068 * forward)
+            * (1.0 - 0.32 * average_height) * elevation;
+    }
+    optical_depth *= aerial_perspective * sky_access;
+    let edge = landscape_fade(position) * sky_access;
+    return (1.0 - exp(-optical_depth) * (1.0 - edge)) * (1.0 - effects);
 }
 
 fn aerial_radiance(position: vec3<f32>) -> vec3<f32> {
     let direction = safe_direction(position);
     let horizon = vec3<f32>(direction.x, clamp(direction.y, 0.0, 0.14), direction.z);
     let warm_day = 1.0 - smoothstep(0.86, 0.955, frame.sun_direction.y);
-    let sunward = pow(max(dot(direction, frame.sun_direction), 0.0), 5.0)
-        * sun_presence() * clear_weather() * warm_day;
+    let sun_dot = max(dot(direction, frame.sun_direction), 0.0);
+    let sun_dot2 = sun_dot * sun_dot;
+    let sunward = (sun_dot2 * sun_dot2 * sun_dot) * sun_presence() * clear_weather() * warm_day;
     let glow = golden_sky_glow(horizon);
     // Keep distant aerial haze airy and translucent rather than a heavy orange fog wall.
     let dome = overworld_sky_dome(horizon, clamp(glow.r * 0.45, 0.0, 1.0));
@@ -55,10 +81,18 @@ fn aerial_radiance(position: vec3<f32>) -> vec3<f32> {
     // Moody cool silver-white hazy mist at night, brightening softly toward the moon
     // while preserving dark night contrast and crisp silhouettes.
     let night_mist = (1.0 - daylight()) * moonlight_presence() * clear_weather();
-    let moonward = pow(max(dot(direction, frame.moon_direction), 0.0), 4.0);
-    let night_target = vec3<f32>(0.0085, 0.0105, 0.0145) + MOONLIGHT * (0.010 * moonward);
-    let base_radiance = mix(dome, night_target, night_mist * 0.85);
-    return base_radiance + glow * 0.36 + airy_sun * (0.24 * sunward * twilight_daylight());
+    var base_radiance = dome;
+    if night_mist > 0.001 {
+        let moon_dot = max(dot(direction, frame.moon_direction), 0.0);
+        let moon_dot2 = moon_dot * moon_dot;
+        let night_target = vec3<f32>(0.0085, 0.0105, 0.0145) + MOONLIGHT * (0.010 * moon_dot2 * moon_dot2);
+        base_radiance = mix(dome, night_target, night_mist * 0.85);
+    }
+    let radiance = base_radiance + glow * 0.48 + airy_sun * (0.20 * sunward * twilight_daylight());
+    let edge = landscape_fade(position);
+    if edge <= 0.0 { return radiance; }
+    let distant = sky_backdrop(frame.fog_color, direction, 0.0);
+    return mix(radiance, distant, edge);
 }
 
 fn apply_aerial_perspective(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {

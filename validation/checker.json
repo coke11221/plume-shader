@@ -1,111 +1,118 @@
 {
-  "upstream_revision": "0a875da91dbb0fdcb7ba8c42c11341aa229af51a",
+  "upstream_revision": "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be",
   "checks": [
     {
       "path": "source/default",
       "ok": true,
       "id": "plume_shader",
-      "version": "0.7.8",
+      "version": "0.8.1",
       "api": "0.2",
-      "sha256": "44e6162d33ecc75ed01e2fb656e74bc14aa0ab0491a3c39f86bebd4f472ff775",
+      "sha256": "3abcf2a4d447866dc63a82f26f617ad0f9b344aec223112c7de5d48b3d67d91e",
       "stages": [
         {
           "stage": "sky",
           "file": "sky.wgsl",
           "label": "Directional sky",
-          "expressions": 3351,
-          "texture_reads": 11
+          "expressions": 4926,
+          "texture_reads": 14
         },
         {
           "stage": "vertex",
           "file": "vertex.wgsl",
           "label": "Foliage wind",
-          "expressions": 3559,
-          "texture_reads": 11
+          "expressions": 4946,
+          "texture_reads": 13
         },
         {
           "stage": "material",
           "file": "material.wgsl",
           "label": "Terrain and water",
-          "expressions": 8951,
-          "texture_reads": 26
+          "expressions": 12948,
+          "texture_reads": 50
         },
         {
           "stage": "weather",
           "file": "weather.wgsl",
           "label": "Rain and snow",
-          "expressions": 3311,
-          "texture_reads": 11
+          "expressions": 4698,
+          "texture_reads": 13
+        },
+        {
+          "stage": "before_world",
+          "file": "cloud_dome.wgsl",
+          "label": "Cloud sky dome",
+          "expressions": 4663,
+          "texture_reads": 14
         },
         {
           "stage": "post",
           "file": "post/reflections.wgsl",
           "label": "Glossy surface reflections",
-          "expressions": 4035,
-          "texture_reads": 21
+          "expressions": 5636,
+          "texture_reads": 24
         },
         {
           "stage": "post",
           "file": "post/atmosphere.wgsl",
           "label": "Volumetric sunlight",
-          "expressions": 4371,
-          "texture_reads": 28
+          "expressions": 6520,
+          "texture_reads": 48
         },
         {
           "stage": "post",
           "file": "post/contact_ao.wgsl",
           "label": "Contact ambient occlusion",
-          "expressions": 3704,
-          "texture_reads": 16
+          "expressions": 5451,
+          "texture_reads": 19
+        },
+        {
+          "stage": "post",
+          "file": "post/exposure.wgsl",
+          "label": "Exposure metering",
+          "expressions": 4936,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_extract.wgsl",
           "label": "Bloom extraction",
-          "expressions": 3778,
-          "texture_reads": 22
+          "expressions": 5359,
+          "texture_reads": 25
         },
         {
           "stage": "post",
           "file": "post/bloom_horizontal.wgsl",
           "label": "Bloom horizontal",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4780,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_vertical.wgsl",
           "label": "Bloom vertical",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4792,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/composite.wgsl",
           "label": "Atmosphere and bloom",
-          "expressions": 4695,
-          "texture_reads": 20
-        },
-        {
-          "stage": "post",
-          "file": "post/antialias.wgsl",
-          "label": "Edge smoothing",
-          "expressions": 3537,
-          "texture_reads": 23
+          "expressions": 6840,
+          "texture_reads": 30
         },
         {
           "stage": "tonemap",
           "file": "tonemap.wgsl",
           "label": "Artistic grading and highlights",
-          "expressions": 3421,
-          "texture_reads": 12
+          "expressions": 5041,
+          "texture_reads": 22
         },
         {
           "stage": "entity",
           "file": "entity.wgsl",
           "label": "Entity lighting",
-          "expressions": 6186,
-          "texture_reads": 21
+          "expressions": 9039,
+          "texture_reads": 41
         }
       ],
       "problems": []
@@ -114,107 +121,114 @@
       "path": "lite",
       "ok": true,
       "id": "plume_shader",
-      "version": "0.7.8",
+      "version": "0.8.1",
       "api": "0.2",
-      "sha256": "23c3cc3fa9972dfb15ec7c0e9dc8b63956b338ce8ec186db83a0af85e6e32b06",
+      "sha256": "c080f3aa061961c5e348a53a87ae565f055a3b21b8ef60fd5853e56ac14f2364",
       "stages": [
         {
           "stage": "sky",
           "file": "sky.wgsl",
           "label": "Directional sky",
-          "expressions": 3351,
-          "texture_reads": 11
+          "expressions": 4926,
+          "texture_reads": 14
         },
         {
           "stage": "vertex",
           "file": "vertex.wgsl",
           "label": "Foliage wind",
-          "expressions": 3559,
-          "texture_reads": 11
+          "expressions": 4946,
+          "texture_reads": 13
         },
         {
           "stage": "material",
           "file": "material.wgsl",
           "label": "Terrain and water",
-          "expressions": 8951,
-          "texture_reads": 26
+          "expressions": 12948,
+          "texture_reads": 50
         },
         {
           "stage": "weather",
           "file": "weather.wgsl",
           "label": "Rain and snow",
-          "expressions": 3311,
-          "texture_reads": 11
+          "expressions": 4698,
+          "texture_reads": 13
+        },
+        {
+          "stage": "before_world",
+          "file": "cloud_dome.wgsl",
+          "label": "Cloud sky dome",
+          "expressions": 4663,
+          "texture_reads": 14
         },
         {
           "stage": "post",
           "file": "post/reflections.wgsl",
           "label": "Glossy surface reflections",
-          "expressions": 4035,
-          "texture_reads": 21
+          "expressions": 5636,
+          "texture_reads": 24
         },
         {
           "stage": "post",
           "file": "post/atmosphere.wgsl",
           "label": "Volumetric sunlight",
-          "expressions": 4371,
-          "texture_reads": 28
+          "expressions": 6520,
+          "texture_reads": 48
         },
         {
           "stage": "post",
           "file": "post/contact_ao.wgsl",
           "label": "Contact ambient occlusion",
-          "expressions": 3704,
-          "texture_reads": 16
+          "expressions": 5451,
+          "texture_reads": 19
+        },
+        {
+          "stage": "post",
+          "file": "post/exposure.wgsl",
+          "label": "Exposure metering",
+          "expressions": 4936,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_extract.wgsl",
           "label": "Bloom extraction",
-          "expressions": 3778,
-          "texture_reads": 22
+          "expressions": 5359,
+          "texture_reads": 25
         },
         {
           "stage": "post",
           "file": "post/bloom_horizontal.wgsl",
           "label": "Bloom horizontal",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4780,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_vertical.wgsl",
           "label": "Bloom vertical",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4792,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/composite.wgsl",
           "label": "Atmosphere and bloom",
-          "expressions": 4695,
-          "texture_reads": 20
-        },
-        {
-          "stage": "post",
-          "file": "post/antialias.wgsl",
-          "label": "Edge smoothing",
-          "expressions": 3537,
-          "texture_reads": 23
+          "expressions": 6840,
+          "texture_reads": 30
         },
         {
           "stage": "tonemap",
           "file": "tonemap.wgsl",
           "label": "Artistic grading and highlights",
-          "expressions": 3421,
-          "texture_reads": 12
+          "expressions": 5041,
+          "texture_reads": 22
         },
         {
           "stage": "entity",
           "file": "entity.wgsl",
           "label": "Entity lighting",
-          "expressions": 6186,
-          "texture_reads": 21
+          "expressions": 9039,
+          "texture_reads": 41
         }
       ],
       "problems": []
@@ -223,107 +237,114 @@
       "path": "balanced",
       "ok": true,
       "id": "plume_shader",
-      "version": "0.7.8",
+      "version": "0.8.1",
       "api": "0.2",
-      "sha256": "9b36cb2210b1ba1fd0f8c57cf19f9a3002084bdde79dbe765e7b1a64f9189396",
+      "sha256": "3abcf2a4d447866dc63a82f26f617ad0f9b344aec223112c7de5d48b3d67d91e",
       "stages": [
         {
           "stage": "sky",
           "file": "sky.wgsl",
           "label": "Directional sky",
-          "expressions": 3351,
-          "texture_reads": 11
+          "expressions": 4926,
+          "texture_reads": 14
         },
         {
           "stage": "vertex",
           "file": "vertex.wgsl",
           "label": "Foliage wind",
-          "expressions": 3559,
-          "texture_reads": 11
+          "expressions": 4946,
+          "texture_reads": 13
         },
         {
           "stage": "material",
           "file": "material.wgsl",
           "label": "Terrain and water",
-          "expressions": 8951,
-          "texture_reads": 26
+          "expressions": 12948,
+          "texture_reads": 50
         },
         {
           "stage": "weather",
           "file": "weather.wgsl",
           "label": "Rain and snow",
-          "expressions": 3311,
-          "texture_reads": 11
+          "expressions": 4698,
+          "texture_reads": 13
+        },
+        {
+          "stage": "before_world",
+          "file": "cloud_dome.wgsl",
+          "label": "Cloud sky dome",
+          "expressions": 4663,
+          "texture_reads": 14
         },
         {
           "stage": "post",
           "file": "post/reflections.wgsl",
           "label": "Glossy surface reflections",
-          "expressions": 4035,
-          "texture_reads": 21
+          "expressions": 5636,
+          "texture_reads": 24
         },
         {
           "stage": "post",
           "file": "post/atmosphere.wgsl",
           "label": "Volumetric sunlight",
-          "expressions": 4371,
-          "texture_reads": 28
+          "expressions": 6520,
+          "texture_reads": 48
         },
         {
           "stage": "post",
           "file": "post/contact_ao.wgsl",
           "label": "Contact ambient occlusion",
-          "expressions": 3704,
-          "texture_reads": 16
+          "expressions": 5451,
+          "texture_reads": 19
+        },
+        {
+          "stage": "post",
+          "file": "post/exposure.wgsl",
+          "label": "Exposure metering",
+          "expressions": 4936,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_extract.wgsl",
           "label": "Bloom extraction",
-          "expressions": 3778,
-          "texture_reads": 22
+          "expressions": 5359,
+          "texture_reads": 25
         },
         {
           "stage": "post",
           "file": "post/bloom_horizontal.wgsl",
           "label": "Bloom horizontal",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4780,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_vertical.wgsl",
           "label": "Bloom vertical",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4792,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/composite.wgsl",
           "label": "Atmosphere and bloom",
-          "expressions": 4695,
-          "texture_reads": 20
-        },
-        {
-          "stage": "post",
-          "file": "post/antialias.wgsl",
-          "label": "Edge smoothing",
-          "expressions": 3537,
-          "texture_reads": 23
+          "expressions": 6840,
+          "texture_reads": 30
         },
         {
           "stage": "tonemap",
           "file": "tonemap.wgsl",
           "label": "Artistic grading and highlights",
-          "expressions": 3421,
-          "texture_reads": 12
+          "expressions": 5041,
+          "texture_reads": 22
         },
         {
           "stage": "entity",
           "file": "entity.wgsl",
           "label": "Entity lighting",
-          "expressions": 6186,
-          "texture_reads": 21
+          "expressions": 9039,
+          "texture_reads": 41
         }
       ],
       "problems": []
@@ -332,107 +353,114 @@
       "path": "high",
       "ok": true,
       "id": "plume_shader",
-      "version": "0.7.8",
+      "version": "0.8.1",
       "api": "0.2",
-      "sha256": "d3b0735d0564a9cdaa02f832fd63c579267d08619be4f5c352738551ce53f1aa",
+      "sha256": "59c982fc8c6e06c79d3f106696fcb5b8a37c9f448803f905bf606b8ca56ae82e",
       "stages": [
         {
           "stage": "sky",
           "file": "sky.wgsl",
           "label": "Directional sky",
-          "expressions": 3351,
-          "texture_reads": 11
+          "expressions": 4926,
+          "texture_reads": 14
         },
         {
           "stage": "vertex",
           "file": "vertex.wgsl",
           "label": "Foliage wind",
-          "expressions": 3559,
-          "texture_reads": 11
+          "expressions": 4946,
+          "texture_reads": 13
         },
         {
           "stage": "material",
           "file": "material.wgsl",
           "label": "Terrain and water",
-          "expressions": 8951,
-          "texture_reads": 26
+          "expressions": 12948,
+          "texture_reads": 50
         },
         {
           "stage": "weather",
           "file": "weather.wgsl",
           "label": "Rain and snow",
-          "expressions": 3311,
-          "texture_reads": 11
+          "expressions": 4698,
+          "texture_reads": 13
+        },
+        {
+          "stage": "before_world",
+          "file": "cloud_dome.wgsl",
+          "label": "Cloud sky dome",
+          "expressions": 4663,
+          "texture_reads": 14
         },
         {
           "stage": "post",
           "file": "post/reflections.wgsl",
           "label": "Glossy surface reflections",
-          "expressions": 4035,
-          "texture_reads": 21
+          "expressions": 5636,
+          "texture_reads": 24
         },
         {
           "stage": "post",
           "file": "post/atmosphere.wgsl",
           "label": "Volumetric sunlight",
-          "expressions": 4371,
-          "texture_reads": 28
+          "expressions": 6520,
+          "texture_reads": 48
         },
         {
           "stage": "post",
           "file": "post/contact_ao.wgsl",
           "label": "Contact ambient occlusion",
-          "expressions": 3704,
-          "texture_reads": 16
+          "expressions": 5451,
+          "texture_reads": 19
+        },
+        {
+          "stage": "post",
+          "file": "post/exposure.wgsl",
+          "label": "Exposure metering",
+          "expressions": 4936,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_extract.wgsl",
           "label": "Bloom extraction",
-          "expressions": 3778,
-          "texture_reads": 22
+          "expressions": 5359,
+          "texture_reads": 25
         },
         {
           "stage": "post",
           "file": "post/bloom_horizontal.wgsl",
           "label": "Bloom horizontal",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4780,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_vertical.wgsl",
           "label": "Bloom vertical",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4792,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/composite.wgsl",
           "label": "Atmosphere and bloom",
-          "expressions": 4695,
-          "texture_reads": 20
-        },
-        {
-          "stage": "post",
-          "file": "post/antialias.wgsl",
-          "label": "Edge smoothing",
-          "expressions": 3537,
-          "texture_reads": 23
+          "expressions": 6840,
+          "texture_reads": 30
         },
         {
           "stage": "tonemap",
           "file": "tonemap.wgsl",
           "label": "Artistic grading and highlights",
-          "expressions": 3421,
-          "texture_reads": 12
+          "expressions": 5041,
+          "texture_reads": 22
         },
         {
           "stage": "entity",
           "file": "entity.wgsl",
           "label": "Entity lighting",
-          "expressions": 6186,
-          "texture_reads": 21
+          "expressions": 9039,
+          "texture_reads": 41
         }
       ],
       "problems": []
@@ -441,107 +469,114 @@
       "path": "ultra",
       "ok": true,
       "id": "plume_shader",
-      "version": "0.7.8",
+      "version": "0.8.1",
       "api": "0.2",
-      "sha256": "0044957c263a47fcbc0140cecd008d2d40e3e99cf00a097bd6f9de70a274ff8d",
+      "sha256": "663c6c91f3170ec397923c46edf9594ddbee74e388c7fbeace02eb7c33438a65",
       "stages": [
         {
           "stage": "sky",
           "file": "sky.wgsl",
           "label": "Directional sky",
-          "expressions": 3351,
-          "texture_reads": 11
+          "expressions": 4926,
+          "texture_reads": 14
         },
         {
           "stage": "vertex",
           "file": "vertex.wgsl",
           "label": "Foliage wind",
-          "expressions": 3559,
-          "texture_reads": 11
+          "expressions": 4946,
+          "texture_reads": 13
         },
         {
           "stage": "material",
           "file": "material.wgsl",
           "label": "Terrain and water",
-          "expressions": 8951,
-          "texture_reads": 26
+          "expressions": 12948,
+          "texture_reads": 50
         },
         {
           "stage": "weather",
           "file": "weather.wgsl",
           "label": "Rain and snow",
-          "expressions": 3311,
-          "texture_reads": 11
+          "expressions": 4698,
+          "texture_reads": 13
+        },
+        {
+          "stage": "before_world",
+          "file": "cloud_dome.wgsl",
+          "label": "Cloud sky dome",
+          "expressions": 4663,
+          "texture_reads": 14
         },
         {
           "stage": "post",
           "file": "post/reflections.wgsl",
           "label": "Glossy surface reflections",
-          "expressions": 4035,
-          "texture_reads": 21
+          "expressions": 5636,
+          "texture_reads": 24
         },
         {
           "stage": "post",
           "file": "post/atmosphere.wgsl",
           "label": "Volumetric sunlight",
-          "expressions": 4371,
-          "texture_reads": 28
+          "expressions": 6520,
+          "texture_reads": 48
         },
         {
           "stage": "post",
           "file": "post/contact_ao.wgsl",
           "label": "Contact ambient occlusion",
-          "expressions": 3704,
-          "texture_reads": 16
+          "expressions": 5451,
+          "texture_reads": 19
+        },
+        {
+          "stage": "post",
+          "file": "post/exposure.wgsl",
+          "label": "Exposure metering",
+          "expressions": 4936,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_extract.wgsl",
           "label": "Bloom extraction",
-          "expressions": 3778,
-          "texture_reads": 22
+          "expressions": 5359,
+          "texture_reads": 25
         },
         {
           "stage": "post",
           "file": "post/bloom_horizontal.wgsl",
           "label": "Bloom horizontal",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4780,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_vertical.wgsl",
           "label": "Bloom vertical",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4792,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/composite.wgsl",
           "label": "Atmosphere and bloom",
-          "expressions": 4695,
-          "texture_reads": 20
-        },
-        {
-          "stage": "post",
-          "file": "post/antialias.wgsl",
-          "label": "Edge smoothing",
-          "expressions": 3537,
-          "texture_reads": 23
+          "expressions": 6840,
+          "texture_reads": 30
         },
         {
           "stage": "tonemap",
           "file": "tonemap.wgsl",
           "label": "Artistic grading and highlights",
-          "expressions": 3421,
-          "texture_reads": 12
+          "expressions": 5041,
+          "texture_reads": 22
         },
         {
           "stage": "entity",
           "file": "entity.wgsl",
           "label": "Entity lighting",
-          "expressions": 6186,
-          "texture_reads": 21
+          "expressions": 9039,
+          "texture_reads": 41
         }
       ],
       "problems": []
@@ -550,107 +585,114 @@
       "path": "distribution",
       "ok": true,
       "id": "plume_shader",
-      "version": "0.7.8",
+      "version": "0.8.1",
       "api": "0.2",
-      "sha256": "44e6162d33ecc75ed01e2fb656e74bc14aa0ab0491a3c39f86bebd4f472ff775",
+      "sha256": "3abcf2a4d447866dc63a82f26f617ad0f9b344aec223112c7de5d48b3d67d91e",
       "stages": [
         {
           "stage": "sky",
           "file": "sky.wgsl",
           "label": "Directional sky",
-          "expressions": 3351,
-          "texture_reads": 11
+          "expressions": 4926,
+          "texture_reads": 14
         },
         {
           "stage": "vertex",
           "file": "vertex.wgsl",
           "label": "Foliage wind",
-          "expressions": 3559,
-          "texture_reads": 11
+          "expressions": 4946,
+          "texture_reads": 13
         },
         {
           "stage": "material",
           "file": "material.wgsl",
           "label": "Terrain and water",
-          "expressions": 8951,
-          "texture_reads": 26
+          "expressions": 12948,
+          "texture_reads": 50
         },
         {
           "stage": "weather",
           "file": "weather.wgsl",
           "label": "Rain and snow",
-          "expressions": 3311,
-          "texture_reads": 11
+          "expressions": 4698,
+          "texture_reads": 13
+        },
+        {
+          "stage": "before_world",
+          "file": "cloud_dome.wgsl",
+          "label": "Cloud sky dome",
+          "expressions": 4663,
+          "texture_reads": 14
         },
         {
           "stage": "post",
           "file": "post/reflections.wgsl",
           "label": "Glossy surface reflections",
-          "expressions": 4035,
-          "texture_reads": 21
+          "expressions": 5636,
+          "texture_reads": 24
         },
         {
           "stage": "post",
           "file": "post/atmosphere.wgsl",
           "label": "Volumetric sunlight",
-          "expressions": 4371,
-          "texture_reads": 28
+          "expressions": 6520,
+          "texture_reads": 48
         },
         {
           "stage": "post",
           "file": "post/contact_ao.wgsl",
           "label": "Contact ambient occlusion",
-          "expressions": 3704,
-          "texture_reads": 16
+          "expressions": 5451,
+          "texture_reads": 19
+        },
+        {
+          "stage": "post",
+          "file": "post/exposure.wgsl",
+          "label": "Exposure metering",
+          "expressions": 4936,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_extract.wgsl",
           "label": "Bloom extraction",
-          "expressions": 3778,
-          "texture_reads": 22
+          "expressions": 5359,
+          "texture_reads": 25
         },
         {
           "stage": "post",
           "file": "post/bloom_horizontal.wgsl",
           "label": "Bloom horizontal",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4780,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/bloom_vertical.wgsl",
           "label": "Bloom vertical",
-          "expressions": 3389,
-          "texture_reads": 18
+          "expressions": 4792,
+          "texture_reads": 20
         },
         {
           "stage": "post",
           "file": "post/composite.wgsl",
           "label": "Atmosphere and bloom",
-          "expressions": 4695,
-          "texture_reads": 20
-        },
-        {
-          "stage": "post",
-          "file": "post/antialias.wgsl",
-          "label": "Edge smoothing",
-          "expressions": 3537,
-          "texture_reads": 23
+          "expressions": 6840,
+          "texture_reads": 30
         },
         {
           "stage": "tonemap",
           "file": "tonemap.wgsl",
           "label": "Artistic grading and highlights",
-          "expressions": 3421,
-          "texture_reads": 12
+          "expressions": 5041,
+          "texture_reads": 22
         },
         {
           "stage": "entity",
           "file": "entity.wgsl",
           "label": "Entity lighting",
-          "expressions": 6186,
-          "texture_reads": 21
+          "expressions": 9039,
+          "texture_reads": 41
         }
       ],
       "problems": []
@@ -667,8 +709,8 @@
     "all minimums",
     "all maximums"
   ],
-  "full_pack_runtime_visual_verified": false,
-  "full_pack_runtime_report": "0.7.8/runtime.json",
-  "performance_measured": false,
-  "comparative_shader_overhead_measured": false
+  "full_pack_runtime_visual_verified": true,
+  "full_pack_runtime_report": "0.8.1/runtime.json",
+  "performance_measured": true,
+  "comparative_shader_overhead_measured": true
 }

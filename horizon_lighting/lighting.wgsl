@@ -151,20 +151,53 @@ fn solar_radiance() -> vec3<f32> {
 
 fn leaf_light_incidence(angle: f32) -> f32 {
     let front = max(angle, 0.0);
-    return max(front, (0.54 + 0.36 * abs(angle)) * (0.85 + 0.15 * front));
+    // Only part of a cluster faces the light at grazing incidence. Transmission
+    // through a backlit cluster is accounted for separately, along the sun ray.
+    let wrapped = 0.32 + 0.45 * front;
+    return max(front, wrapped) * mix(0.35, 1.0, smoothstep(-0.88, 0.0, angle));
+}
+
+// Combine diffuse transmission through tilted leaves with a smaller
+// bright core. The forward direction runs from the eye toward the sun.
+fn foliage_forward(forward: f32) -> f32 {
+    let broad = smoothstep(0.10, 1.0, forward);
+    let core = exp2(17.0 * min(forward - 1.0, 0.0));
+    return 0.56 * broad * broad + 0.44 * core;
+}
+
+fn leaf_sun_angles(direction: vec3<f32>, n: vec3<f32>, sun: vec3<f32>) -> vec2<f32> {
+    let mirror = dot(direction, reflect(sun, n));
+    let wax = exp2(12.0 * min(mirror - 1.0, 0.0));
+    let wax2 = wax * wax;
+    return vec2<f32>(foliage_forward(dot(direction, sun)),
+                     0.39 * wax + 0.61 * wax2 * wax2);
+}
+
+fn leaf_transmittance(pigment: vec3<f32>, thickness: f32) -> vec3<f32> {
+    // The first fraction of the path still carries the full spectrum of
+    // the source. Longer paths progressively select the pigment's hue.
+    // A richer green pigment removes the short wavelengths first. A thin
+    // edge still passes warm white light, then lime, then deep green.
+    let green = smoothstep(0.05, 0.44, pigment.g - max(pigment.r, pigment.b));
+    let selective = smoothstep(0.038, 0.16, thickness) * green;
+    let absorption = vec3<f32>(2.56) + 6.1 * (1.0 - pigment) + selective * vec3<f32>(-0.52, 0.0, 1.20);
+    let surface = 1.0 - smoothstep(0.03, 0.29, thickness);
+    let direct = exp(-thickness * mix(absorption, vec3<f32>(2.56), 0.64 * surface));
+    let diffuse = pigment * pigment * exp(-1.62 * thickness);
+    return direct + 0.14 * diffuse;
 }
 
 fn shade_surface(position: vec3<f32>, normal: vec3<f32>, sky_light: f32,
                  albedo: vec3<f32>, emission: f32, local: vec3<f32>, grass: bool,
                  green_receiver: bool, noon_fill: f32) -> vec3<f32> {
     return shade_surface_with_celestial_response(position, normal, sky_light, albedo, emission, local,
-        grass, false, green_receiver, false, noon_fill, vec2<f32>(0.0), vec4<f32>(0.0)).rgb;
+        grass, false, green_receiver, false, noon_fill, vec4<f32>(0.0), vec4<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0)).rgb;
 }
 
 fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>, sky_light: f32,
                                          albedo: vec3<f32>, emission: f32, local: vec3<f32>, grass: bool,
                                          leaves: bool, green_receiver: bool, solid: bool, noon_fill: f32,
-                                         response: vec2<f32>, highlight: vec4<f32>) -> vec4<f32> {
+                                         response: vec4<f32>, highlight: vec4<f32>, detail: vec3<f32>) -> vec4<f32> {
     if frame.dimension != 0 {
         let ambient = select(vec3<f32>(0.046, 0.024, 0.018), vec3<f32>(0.022, 0.027, 0.043),
             frame.dimension == 1);
@@ -181,13 +214,19 @@ fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>,
     // Sample toward the open hemisphere, with darker fill on downward faces.
     // Thin grass uses the same upward bias on both sides of its cutout.
     let fill_normal = select(normal, up, grass);
-    let visibility = shadow_visibility(position, fill_normal);
     let light_angle = dot(normal, frame.light_direction);
-    let lambert = max(light_angle, 0.0);
+    let lambert = clamp(light_angle + detail.x, 0.0, 1.0);
     let sun = sun_presence();
     let daytime_sun = smoothstep(0.30, 0.68, frame.sun_direction.y);
     let sunset = sunset_weight() * sun;
     let moon = (1.0 - sun) * moonlight_presence() * f32(night_brightness > 0.0);
+    // Skip shadow-map PCF in sealed caves, when neither body shines, or on solid faces
+    // turned well away from the light (where both lambert and side_facing are zero).
+    var path = LightPath(0.0, vec3<f32>(1.0), 0.0, 0.0);
+    if sky_level > 0.001 && (sun > 0.0 || moon > 0.0) && (grass || leaves || light_angle > -0.22) {
+        path = surface_light_path(position, fill_normal);
+    }
+    let visibility = path.visibility;
     let low_sun = golden_hour();
     let low_moon = 1.0 - smoothstep(0.34, 0.74, frame.moon_direction.y);
     let open_sky = smoothstep(0.32, 0.80, sky_level) * f32(frame.eye_in == 0u);
@@ -203,7 +242,11 @@ fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>,
     // Recover open-sky diffuse light on solid sides already darkened by the vertex tint.
     let side_skylight = side * side_axis * f32(!leaves) * daytime_sun
         * smoothstep(0.48, 0.88, open_sky * sky_level);
-    let ambient_side_mix = max(top_light_mix, side_skylight);
+    // A shaded leaf still receives sky from the side. Decouple a share of
+    // this fill from shadow visibility so a moving shadow does not also
+    // extinguish the sky or make the cube's baked face shade pop back in.
+    let side_fill = 0.28 * leaf_exposure * side * side_axis * sun;
+    let ambient_side_mix = max(max(top_light_mix, side_skylight), side_fill);
     // Keep vertical walls darker than upward-facing open ground outside high noon.
     let side_bounce = 1.0 + select(0.08, 0.68, noon_fill > 0.5) * side_skylight;
     let sky_normal = mix(fill_normal, up, top_light_mix);
@@ -219,10 +262,11 @@ fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>,
     let sky_level_fill = select(0.48, 1.42, foliage) * (sky_level - sky);
     let sky_energy_fill = select(0.15, 0.40, foliage) * sky;
     let crown_fill = leaf_exposure * sky * (0.30 + 0.16 * max(sky_normal.y, 0.0));
-    let shade_access = open_sky * smoothstep(0.50, 0.90, sky_level) * (1.0 - visibility);
+    let shade_access = open_sky * smoothstep(0.50, 0.90, sky_level) * (1.0 - visibility)
+        * f32(grass || leaves || light_angle > 0.0);
     // Only lift harsh cast shadows when direct sun can actually reach open ground;
     // in rain/overcast this must fade to zero so shadows never render brighter than lit ground.
-    let shaded_fill = select(select(0.06, 0.10, noon_fill > 0.5), 0.32, foliage || leaves)
+    let shaded_fill = select(select(0.06, 0.10, noon_fill > 0.5), select(0.32, 0.24, leaves), foliage || leaves)
         * sky * shade_access * sun * (1.0 - overcast_weight());
     // Recover some diffuse light lost to the squared skylight response under leaves.
     let day_access = sky + open_sky * (sky_level_fill + sky_energy_fill) * facing_sky + crown_fill + shaded_fill;
@@ -250,7 +294,10 @@ fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>,
         let face_light = leaf_light_incidence(light_angle) * leaf_gain;
         let crown_light = leaf_light_incidence(frame.light_direction.y) * leaf_gain;
         diffuse = mix(diffuse, max(diffuse, face_light), leaf_weight);
-        diffuse = mix(diffuse, crown_light * side_unshade, top_light_mix);
+        let incidence = smoothstep(-0.10, 0.98, light_angle);
+        let flank = mix(0.37, 0.99, incidence) * crown_light;
+        // Undo the baked cardinal darkening, but retain the angular falloff.
+        diffuse = mix(diffuse, mix(flank, face_light, 0.35) * side_unshade, top_light_mix);
     } else if top_light_mix > 0.0 {
         let overhead = max(frame.light_direction.y, 0.0);
         let top_wrap = 0.52 * low_sun_fill_strength * sqrt(overhead) * (1.0 - overhead) * (1.0 - lambert);
@@ -259,6 +306,21 @@ fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>,
     }
     let solar = solar_radiance();
     let tint = sunlight_tint();
+    // Preserve the colour of saturated panes in very amber light. Mix a small
+    // share of neutral daylight into the incident spectrum before filtering.
+    var light_filter = path.filter_rgb;
+    // Modulate only filtered direct light on immersed solid receivers. Visibility,
+    // cloud cover, absorption and the existing underwater shafts retain ownership.
+    if solid && !leaves && path.water_length > 0.08 && sun > 0.0 && clear > 0.0 {
+        light_filter *= mix(1.0, water_caustic_gain(position, normal, path.water_length, frame.time), sun * clear);
+    }
+    let stain = max(light_filter.r, max(light_filter.g, light_filter.b))
+        - min(light_filter.r, min(light_filter.g, light_filter.b));
+    if stain > 0.01 && sun > 0.0 {
+        let white = dot(solar, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let balance = clamp(vec3<f32>(white) / max(solar, vec3<f32>(0.01)), vec3<f32>(0.92), vec3<f32>(2.6));
+        light_filter *= mix(vec3<f32>(1.0), balance, 0.75 * stain * sun);
+    }
     let plant_neutral = (0.64 - 0.08 * low_sun * golden_warmth) * mix(1.0, 0.55, daytime_sun);
     // Balance red vs green on green foliage while preserving the warm low-blue golden sunlight spectrum.
     let foliage_solar = vec3<f32>(mix(solar.r, solar.g, plant_neutral),
@@ -283,24 +345,32 @@ fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>,
     let side_glint = select(0.0, dry_glint * top_light_mix, side > 0.0 && dry_glint > 0.0);
     let dry_sun = smoothstep(0.0, 0.075, frame.sun_direction.y);
     let weather_light = celestial_weather();
-    let surface_visibility = visibility * sky * weather_light;
+    // The baked sky channel describes diffuse access. Inside a window a
+    // resolved direct ray can be much stronger. Keep a sky floor gate for
+    // enclosed caves and use the conservative response outside the map.
+    let aperture = smoothstep(0.018, 0.23, sky_level) * path.coverage
+        * (1.0 - smoothstep(0.75, 1.0, sky_level)) * f32(frame.eye_in == 0u);
+    let direct_sky = mix(sky, max(sky, 0.58 + 0.23 * sky_level), aperture);
+    let surface_visibility = visibility * direct_sky * weather_light;
     var foliage_glow = 0.0;
     if response.y > 0.0 && dry_sun > 0.0 {
         let sightline = safe_direction(position);
         let alignment = smoothstep(0.48, 0.92, dot(sightline, frame.sun_direction));
         // Light can pass through thin leaves and blades from either side.
         let incidence = abs(dot(normal, frame.sun_direction));
+        // Leaf receivers have a measured specular and transmission signal.
+        // Keep only a small diffuse contribution for the tiny cutout edges.
         foliage_glow = response.y * alignment * (0.38 + 0.62 * incidence)
-            * dry_sun * surface_visibility;
+            * dry_sun * surface_visibility * select(1.0, 0.32, leaves);
     }
     let has_dry_light = (glint + through + side_glint) * surface_visibility * max(dry_sun, moon) > 0.0;
     // Skylight prevents direct light where the map cannot resolve a roof or cave.
     var cloud = 1.0;
     let has_highlight = surface_visibility > 0.0 && any(highlight.rgb > vec3<f32>(0.0));
-    if diffuse * sky > 0.0 || has_dry_light || has_highlight || foliage_glow > 0.0 {
+    if diffuse * sky > 0.0 || has_dry_light || has_highlight || foliage_glow > 0.0 || response.w > 0.0 {
         cloud = cloud_light_transmission(position, celestial_direction());
     }
-    let direct_exposure = diffuse * sky * weather_light * cloud;
+    let direct_exposure = diffuse * direct_sky * weather_light * cloud;
     var sky_pigment = albedo;
     var highlight_weight = 0.0;
     let luma_weights = vec3<f32>(0.2126, 0.7152, 0.0722);
@@ -312,12 +382,30 @@ fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>,
         let luma = dot(albedo, luma_weights);
         let chroma = vec3<f32>(0.55 * albedo.r, albedo.g - luma, albedo.b - luma);
         sky_pigment = max(albedo + boost * chroma, vec3<f32>(0.0));
+        if leaves {
+            // Keep the shaded body of the leaf cool. Filter only green
+            // pigments, before adding reflected light or a local lamp.
+            let shaded = 1.0 - smoothstep(0.015, 0.75, direct_exposure);
+            let chlorophyll = smoothstep(0.045, 0.35, green_excess) * sun * clear;
+            let filtered = sky_pigment.r * mix(0.135, 0.43, shaded) * chlorophyll;
+            sky_pigment += vec3<f32>(-filtered, filtered * 0.29, -0.34 * sky_pigment.b * chlorophyll);
+        }
         highlight_weight = 0.10 * smoothstep(0.42, 0.72, green_excess) * daytime_sun
             * smoothstep(0.62, 0.98, direct_exposure * visibility);
     }
-    let sun_pigment = sky_pigment * sun_spectrum;
+    var sun_pigment = sky_pigment * sun_spectrum;
+    if leaves && solid && green_receiver {
+        // Thin leaves return more of the incident yellow light than the
+        // dark biome tint suggests. Only strengthen reflected sunlight.
+        // The regular diffuse path supplies the shadow, cloud and glass.
+        let green = albedo.g * mix(1.0, side_unshade, side * side_axis);
+        let dark = 1.0 - smoothstep(0.105, 0.39, green);
+        let facing = smoothstep(-0.035, 0.57, light_angle);
+        let gain = 1.56 * dark * (0.19 + 0.81 * facing) * leaf_exposure * clear;
+        sun_pigment += albedo * solar * vec3<f32>(1.18, 0.94, 0.85) * gain;
+    }
     let sun_diffuse = mix(sun_pigment, vec3<f32>(dot(sun_pigment, luma_weights)), highlight_weight);
-    let direct = (albedo * moonlight + sun_diffuse * tint * sun) * direct_exposure;
+    let direct = (albedo * moonlight + sun_diffuse * tint * sun) * light_filter * direct_exposure;
     let floor_light = 0.008 + 0.008 * frame.brightness;
     let sunlit_warm_fill = max(sunset, max(0.65 * low_sun_wrap, 0.35 * warm_day)) * visibility * cloud * open_sky
         * (0.35 + 0.65 * max(max(normal.y, 0.0), lambert));
@@ -330,7 +418,7 @@ fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>,
     let sky_fill = mix(ambient, vec3<f32>(dot(ambient, luma_weights)),
         max(mix(0.32, 0.65, noon_fill) * sunlit, mix(0.22, 0.57, noon_fill) * side_skylight));
     let fill_tint = mix(vec3<f32>(1.14, 0.96, 0.66), vec3<f32>(1.18, 0.94, 0.56), sunset);
-    let surface_ambient = sky_fill * mix(vec3<f32>(1.0), fill_tint, warm_fill);
+    let surface_ambient = sky_fill * mix(vec3<f32>(1.0), fill_tint, warm_fill) * detail.y;
     // Artistic diffuse bounce approximation, bounded by skylight; no global illumination pass.
     let sp = sun_palette();
     let bounce_hue = select(sp, vec3<f32>(mix(sp.r, sp.g, 0.45), sp.g, sp.b), green_receiver);
@@ -344,7 +432,7 @@ fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>,
     // Limit block/dynamic light stacking where environmental sunlight is already bright
     // (especially warm sunrise/sunset on yellow or warm blocks) while keeping night and caves vivid.
     let env_irradiance = surface_ambient + warm_bounce
-        + (moonlight + sun_spectrum * tint * sun) * direct_exposure;
+        + (moonlight + sun_spectrum * tint * sun) * light_filter * direct_exposure;
     let env_luma = dot(env_irradiance, luma_weights);
     let env_peak = max(env_irradiance.r, max(env_irradiance.g, env_irradiance.b));
     let env_lit = sky_pigment * (surface_ambient + warm_bounce) + direct;
@@ -365,12 +453,79 @@ fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>,
     let diffuse_lit = env_lit + albedo * vec3<f32>(floor_light) + local_lit;
     var lit = max(diffuse_lit, albedo * emissive);
     var solar_peak = 0.0;
-    if has_highlight {
-        let reflection = highlight.rgb * (solar * tint * sun + moonlight) * (surface_visibility * cloud);
-        lit += reflection;
-        solar_peak = select(0.0, max(reflection.r, max(reflection.g, reflection.b)), highlight.a > 0.0);
+    var leaf_view = vec2<f32>(0.0);
+    if response.z > 0.0 {
+        leaf_view = leaf_sun_angles(safe_direction(position), normal, frame.sun_direction);
     }
-    if has_dry_light {
+    if response.w > 0.0 {
+        // Absorbed and re-emitted light carries the leaf's pigment much
+        // further into the crown than the pale surface reflection below.
+        let peak = max(albedo.r, max(albedo.g, albedo.b));
+        let pigment = albedo / max(peak, 0.035);
+        var hue = leaf_transmittance(pigment, detail.z);
+        let light = mix(vec3<f32>(dot(solar, luma_weights)), solar, 0.30);
+        var scatter = response.w * (0.11 + 1.14 * response.z) * mix(1.0, 0.92, visibility);
+        if !grass {
+            let top = max(normal.y, 0.0);
+            let phase = mix(leaf_view.x, leaf_view.y, top);
+            scatter *= 0.015 + 1.148 * phase;
+            hue *= mix(pigment, vec3<f32>(1.0), 0.52 + 0.48 * phase);
+            hue *= mix(vec3<f32>(1.0), vec3<f32>(1.28, 0.98, 0.86), clear);
+        } else {
+            // A single sheet receives the direct ray on its own surface.
+            // Preserve petal dyes and let the surrounding foliage shade it.
+            let chroma = max(pigment.r, pigment.b) - pigment.g;
+            let petal = smoothstep(0.06, 0.58, chroma);
+            let brilliance = smoothstep(0.16, 0.64, peak);
+            hue *= mix(vec3<f32>(1.0), pigment, mix(0.30, 0.76, petal));
+            scatter = response.w * surface_visibility * mix(0.94, 0.60, brilliance);
+        }
+        let transmitted = hue * light * tint * light_filter
+            * (scatter * cloud * dry_sun * clear * (1.0 - overcast_weight()));
+        lit += transmitted;
+        solar_peak = 1.18 * dot(transmitted, luma_weights);
+    }
+    if response.z > 0.0 && dry_sun * surface_visibility > 0.0 {
+        // Direct light supplies the colour of sun-facing foliage. Only
+        // a broad reflection toward the viewer can add a pale return.
+        let crown = max(normal.y, 0.0);
+        let front = max(light_angle, 0.0);
+        let back = max(-light_angle, 0.0);
+        let rim = 1.0 - smoothstep(0.32, 0.84, frame.sun_direction.y);
+        let share = (0.47 * crown + 0.25 * front * (1.0 - crown))
+            * smoothstep(0.0, 0.065, response.w);
+        let sheen = (crown * (0.055 + 0.71 * rim) + 0.06 * front * (1.0 - crown))
+            * (1.0 - share) * (0.035 + 1.03 * leaf_view.y);
+        let pigment = albedo / max(max(albedo.r, max(albedo.g, albedo.b)), 0.045);
+        let tissue = mix(pigment, pigment * pigment, 0.20);
+        let sun_luma = dot(solar, luma_weights);
+        let film_tint = mix(0.65, 0.12, smoothstep(0.05, 0.78, sheen));
+        // The mirror core carries a broad spectrum. The weaker return
+        // picks up more of the warm sun and leaf pigment.
+        let spectrum = mix(vec3<f32>(sun_luma), solar, mix(0.52, 0.21, leaf_view.y));
+        let wax = spectrum * mix(vec3<f32>(1.0), tissue, film_tint);
+        let translucent = (0.044 + (0.022 + 0.27 * back) * leaf_view.x)
+            * smoothstep(-0.8, 0.0, normal.y);
+        let return_light = (tissue * sun_luma * translucent + wax * sheen) * response.z;
+        // Light petals start with much more energy than a green leaf.
+        let pale = smoothstep(0.28, 0.74, dot(albedo, luma_weights));
+        let strength = smoothstep(0.53, 0.98, sky_level) * mix(0.84, 0.31, pale)
+            * dry_sun * clear * (1.0 - overcast_weight());
+        let leaf_light = return_light * tint * light_filter * (strength * surface_visibility * cloud);
+        lit += leaf_light;
+        // Diffuse a little of the actual sun glint around the leaf. Taking
+        // this from the visible radiance keeps dark and covered crowns quiet.
+        solar_peak += 0.82 * dot(leaf_light, luma_weights);
+    }
+    if has_highlight {
+        let reflection = highlight.rgb * (solar * tint * sun + moonlight) * light_filter * (surface_visibility * cloud);
+        lit += reflection;
+        solar_peak += select(0.0, max(reflection.r, max(reflection.g, reflection.b)), highlight.a > 0.0);
+    }
+    if has_dry_light && response.z > 0.0 {
+        let transmission = (sunlight * dry_sun + moonlight) * albedo * through;
+        lit += transmission * light_filter * (surface_visibility * cloud);
+    } else if has_dry_light {
         let view = safe_direction(-position);
         let half_vector = safe_direction(view + frame.light_direction);
         let cosine = max(dot(normal, half_vector), 0.0);
@@ -427,9 +582,10 @@ fn shade_surface_with_celestial_response(position: vec3<f32>, normal: vec3<f32>,
         let forward = max(dot(-view, frame.light_direction), 0.0);
         let scattered = through * (0.34 + 0.66 * forward * forward);
         let transmission = (sunlight * dry_sun + moonlight) * albedo * scattered;
-        lit += (reflected + side_reflection + transmission) * (surface_visibility * cloud);
+        lit += (reflected + side_reflection + transmission) * light_filter * (surface_visibility * cloud);
     }
-    let foliage_peak = max(solar.r * tint.r, max(solar.g * tint.g, solar.b * tint.b));
+    let filtered_light = solar * tint * light_filter;
+    let foliage_peak = max(filtered_light.r, max(filtered_light.g, filtered_light.b));
     return vec4<f32>(lit, solar_peak + foliage_glow * cloud * foliage_peak);
 }
 
@@ -448,9 +604,13 @@ fn surface_highlight(position: vec3<f32>, normal: vec3<f32>, smoothness: f32,
         // The fixed world-space falloff keeps the affected area from growing with distance.
         let toward_sun = smoothstep(0.25, 0.65, dot(-view, light));
         let mirror = reflect(-light, normal);
-        let angle = max(1.0 - dot(mirror, view), 0.0) / mix(0.00062, 0.00017, smoothness);
+        // Distribute a rough, dry reflection across the grain. As a water
+        // film builds the narrower, brighter return of the coat takes over.
+        let rough = 1.0 - smoothstep(0.50, 0.72, smoothness);
+        let width = mix(0.00062, 0.00017, smoothness) + 0.00043 * rough;
+        let angle = max(1.0 - dot(mirror, view), 0.0) / width;
         if toward_sun <= 0.0 || angle >= 7.0 { return vec4<f32>(0.0); }
-        let radius = mix(0.42, 0.22, smoothness);
+        let radius = mix(0.42, 0.22, smoothness) + 0.04 * rough;
         let to_face = max(dot(-position, normal) / nl, 0.0);
         let offset = (position + mirror * to_face) / radius;
         solar_spot = toward_sun * exp(-max(angle, 0.5 * dot(offset, offset)));
@@ -482,7 +642,7 @@ fn surface_highlight(position: vec3<f32>, normal: vec3<f32>, smoothness: f32,
     let dry_fade = solar_spot * sun_presence();
     let gain = lobe * reflectance / (reflectance + 0.04);
     let polished = smoothstep(0.50, 0.80, smoothness);
-    let shoulder = mix(0.75, 0.88, polished);
+    let shoulder = mix(0.72, 0.88, polished);
     let texture_detail = mix(0.86, 1.0, smoothstep(0.025, 0.24, material_peak));
     let intensity = gain / (1.0 + gain / shoulder) * mix(texture_detail, 1.0, polished);
     return vec4<f32>(colour * (intensity * solar_spot), dry_fade);

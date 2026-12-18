@@ -1,6 +1,7 @@
 param(
     [string]$Checker = "",
-    [switch]$Package
+    [switch]$Package,
+    [string]$CheckerRevision = ""
 )
 $ErrorActionPreference = "Stop"
 $shaderProject = Split-Path -Parent $PSScriptRoot
@@ -19,5 +20,6 @@ if (-not $Checker) {
 $Checker = (Resolve-Path -LiteralPath $Checker).Path
 $shaderArguments = @((Join-Path $PSScriptRoot "validate.py"), "--checker", $Checker)
 if ($Package) { $shaderArguments += "--package" }
+if ($CheckerRevision) { $shaderArguments += @("--checker-revision", $CheckerRevision) }
 & python @shaderArguments
 if ($LASTEXITCODE -ne 0) { throw "Shader validation failed (exit $LASTEXITCODE)." }

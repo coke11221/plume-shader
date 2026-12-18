@@ -1,7 +1,7 @@
 schema = 1
 id = "plume_shader"
 name = "Plume Shader"
-version = "0.7.8"
+version = "0.8.1"
 api = "0.2"
 description = "Raster-only Horizon shader pack featuring golden-hour sunlight, volumetric clouds, directional sky and haze, waving foliage, colored volumetric and dynamic block lighting, planar water mirror and SSR, wet and polished surfaces, custom rain and snow, bloom, and four quality presets."
 authors = ["coke"]
@@ -12,17 +12,34 @@ shared = ["common.wgsl"]
 blend = "linear"
 fog = "pack"
 
+[[resource]]
+name = "cloud_dome"
+format = "rgba16float"
+size = [512, 512]
+keep = "view"
+
+[[before_world]]
+file = "cloud_dome.wgsl"
+name = "Cloud sky dome"
+dispatch = [512, 512, 1]
+workgroup = [16, 16, 1]
+reads = ["cloud_dome_previous"]
+writes = ["cloud_dome"]
+
 [sky]
 file = "sky.wgsl"
+files = ["cloud_lookup.wgsl", "submerged_sky.wgsl"]
+reads = ["cloud_dome"]
 name = "Directional sky"
 clouds = false
 sun = false
 
 [material]
 file = "material.wgsl"
-files = ["shadow.wgsl", "gloss.wgsl", "fog.wgsl", "lighting.wgsl", "water.wgsl"]
+files = ["shadow.wgsl", "gloss.wgsl", "fog.wgsl", "lighting.wgsl", "cloud_lookup.wgsl", "submerged_sky.wgsl", "water.wgsl"]
+reads = ["cloud_dome"]
 name = "Terrain and water"
-coverage = "pack"
+coverage = "engine"
 
 [vertex]
 file = "vertex.wgsl"
@@ -42,6 +59,7 @@ resolution = 2048
 distance = 96.0
 
 [reflection]
+option = "quality_preset"
 
 [[textures]]
 id = "water_normal"
@@ -154,6 +172,14 @@ id = 61
 sprites = ["block/dirt", "block/coarse_dirt", "block/rooted_dirt", "block/mud", "block/podzol_top", "block/podzol_side"]
 
 [[materials]]
+id = 62
+sprites = ["block/*_planks", "block/bamboo_mosaic"]
+
+[[materials]]
+id = 63
+sprites = ["block/*_log", "block/*_log_top", "block/crimson_stem", "block/warped_stem", "block/stripped_crimson_stem", "block/stripped_warped_stem"]
+
+[[materials]]
 id = 50
 sprites = ["block/torch"]
 
@@ -182,6 +208,18 @@ sprites = [
     "block/crimson_fungus", "block/warped_fungus", "block/red_mushroom", "block/brown_mushroom",
     "block/seagrass", "block/tall_seagrass_bottom", "block/kelp", "block/sea_pickle",
 ]
+
+[[tags]]
+id = "tall_lower"
+sprites = [
+    "block/tall_grass_bottom", "block/large_fern_bottom", "block/sunflower_bottom",
+    "block/lilac_bottom", "block/rose_bush_bottom", "block/peony_bottom",
+    "block/pitcher_crop_bottom*", "block/small_dripleaf_stem_bottom",
+]
+
+[[tags]]
+id = "thin_ground_leaf"
+sprites = ["block/leaf_litter*", "block/lily_pad"]
 
 [[lights]]
 blocks = ["torch", "wall_torch"]
@@ -237,7 +275,8 @@ color = [0.73, 1.0, 0.49]
 
 [[post]]
 file = "post/reflections.wgsl"
-files = ["gloss.wgsl"]
+files = ["gloss.wgsl", "cloud_lookup.wgsl"]
+reads = ["cloud_dome"]
 name = "Glossy surface reflections"
 output = "surface_reflection"
 scale = 0.5
@@ -249,12 +288,30 @@ name = "Volumetric sunlight"
 output = "atmosphere"
 scale = 0.5
 
+[[resource]]
+name = "contact_occlusion"
+format = "rgba16float"
+scale = 0.5
+keep = "view"
+
 [[post]]
 file = "post/contact_ao.wgsl"
 files = ["gloss.wgsl"]
 name = "Contact ambient occlusion"
+reads = ["contact_occlusion_previous"]
 output = "contact_occlusion"
-scale = 0.5
+
+[[resource]]
+name = "eye_meter"
+format = "r32float"
+size = [1, 1]
+keep = "view"
+
+[[post]]
+file = "post/exposure.wgsl"
+name = "Exposure metering"
+reads = ["eye_meter_previous"]
+output = "eye_meter"
 
 [[post]]
 file = "post/bloom_extract.wgsl"
@@ -281,10 +338,7 @@ scale = 0.25
 file = "post/composite.wgsl"
 files = ["gloss.wgsl", "fog.wgsl"]
 name = "Atmosphere and bloom"
-
-[[post]]
-file = "post/antialias.wgsl"
-name = "Edge smoothing"
+reads = ["contact_occlusion", "eye_meter"]
 
 [tonemap]
 file = "tonemap.wgsl"
@@ -296,6 +350,7 @@ name = "Quality preset"
 type = "choice"
 values = ["Lite", "Balanced", "High", "Ultra"]
 default = "Balanced"
+resets = "view"
 description = "Lite: Maximum performance. Balanced: Recommended for most players. High: Enhanced visual quality. Ultra: Maximum visual fidelity with full-strength sun beams."
 
 [[pages]]

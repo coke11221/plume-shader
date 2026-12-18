@@ -1,72 +1,35 @@
 // Sky-lit water uses its own directional wave normal map; cave water blends the animated default texture.
 override reflections: bool = true;
-override water_ripples: f32 = 1.0;
-override water_speed: f32 = 2.0;
 override water_clarity: f32 = 1.0;
 
 const WATER_ABSORPTION: vec3<f32> = vec3<f32>(0.34, 0.095, 0.036);
 const AQUATIC_WATER_SCATTER: vec3<f32> = vec3<f32>(0.016, 0.165, 0.33);
 const WATER_SHEET_COLOUR: vec3<f32> = vec3<f32>(0.004, 0.011, 0.016);
-const WATER_AIR_IOR_RATIO: f32 = 1.0 / 1.333;
-
-fn water_normal_slope(uv: vec2<f32>) -> vec2<f32> {
-    let normal = textureSampleLevel(water_normal, water_normal_sampler, uv, 0.0).xyz * 2.0 - 1.0;
-    return normal.xy / max(normal.z, 0.001);
-}
-
-fn water_ripple_slope(position: vec2<f32>, seconds: f32, footprint: f32) -> vec2<f32> {
-    if water_ripples <= 0.0 { return vec2<f32>(0.0); }
-    let swell_scale = 0.0425;
-    let broad_scale = 0.085;
-    let detail_scale = 0.17;
-    let cross_scale = detail_scale * 1.25;
-
-    // Per-octave band-limiting: finer ripples fade out gently first while broader waves
-    // and long-wavelength swells smoothly carry motion across wide lakes and oceans.
-    let w_cross = 1.0 - smoothstep(0.040, 0.185, footprint * cross_scale);
-    let w_detail = 1.0 - smoothstep(0.048, 0.215, footprint * detail_scale);
-    let w_broad = 1.0 - smoothstep(0.055, 0.210, footprint * broad_scale);
-    let w_swell = 1.0 - smoothstep(0.045, 0.122, footprint * swell_scale);
-    if w_swell <= 0.0 && w_broad <= 0.0 && w_detail <= 0.0 && w_cross <= 0.0 {
-        return vec2<f32>(0.0);
-    }
-
-    // Whole tile traversals keep all layers continuous across the hourly wrap while
-    // matching equal-and-opposite world drift velocities across oblique angles.
-    let phase = round(vec2<f32>(36.0, 12.0) * water_speed) * (seconds / 3600.0);
-    var combined = vec2<f32>(0.0);
-
-    if w_swell > 0.0 {
-        let swell = water_normal_slope(vec2<f32>(position.y, position.x) * swell_scale
-            + vec2<f32>(0.19, 0.53) + fract(vec2<f32>(phase.y, phase.x)));
-        combined += swell.yx * (0.34 * w_swell);
-    }
-    if w_broad > 0.0 {
-        let forward_broad = water_normal_slope(position * broad_scale - fract(2.0 * phase));
-        combined += forward_broad * (0.56 * w_broad);
-    }
-    if w_detail > 0.0 {
-        let forward_detail = water_normal_slope(vec2<f32>(position.y, position.x) * detail_scale
-            + vec2<f32>(0.41, 0.73) - fract(4.0 * vec2<f32>(phase.y, phase.x)));
-        combined += forward_detail.yx * (0.36 * w_detail);
-    }
-    if w_cross > 0.0 {
-        let rotated = vec2<f32>(0.6 * position.x - 0.8 * position.y,
-            0.8 * position.x + 0.6 * position.y);
-        let cross_phase = vec2<f32>(3.0 * phase.x - 4.0 * phase.y, 4.0 * phase.x + 3.0 * phase.y);
-        let cross_uv = rotated * cross_scale + vec2<f32>(0.37, 0.61) + fract(cross_phase);
-        let cross_sample = water_normal_slope(cross_uv);
-        let backward = vec2<f32>(0.6 * cross_sample.x + 0.8 * cross_sample.y,
-            -0.8 * cross_sample.x + 0.6 * cross_sample.y);
-        combined += backward * (0.56 * w_cross);
-    }
-
-    return combined * (0.64 * water_ripples);
-}
 
 fn water_texel(uv: vec2<f32>) -> vec2<i32> {
     let size = vec2<i32>(textureDimensions(opaque_color));
     return clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - 1);
+}
+
+// The top of a water block has a downward facing normal from below. Its
+// translucent draw writes depth even at zero opacity, so the later background
+// pass cannot distinguish this sky from submerged geometry. Resolve it here.
+fn submerged_interface(input: MaterialInput) -> Surface {
+    let transparent = Surface(vec4<f32>(0.0));
+    if frame.dimension != 0 || input.position.y <= 0.0 || input.normal.y >= -0.5 {
+        return transparent;
+    }
+    let pixel = water_texel(input.screen);
+    // Keep terrain, mobs and the already fogged banks in the opaque snapshot.
+    if textureLoad(opaque_depth, pixel, 0) > 0.0 { return transparent; }
+    let visibility = 1.0 - clamp(max(frame.blindness, frame.darkness), 0.0, 1.0);
+    if visibility <= 0.0 { return transparent; }
+
+    var night = vec3<f32>(0.0);
+    if frame.sun_direction.y < 0.0 {
+        night = textureLoad(opaque_color, pixel, 0).rgb;
+    }
+    return Surface(vec4<f32>(submerged_sky(input.position, input.light.y, night), visibility));
 }
 
 fn water_plane_distance(direction: vec3<f32>, position: vec3<f32>, normal: vec3<f32>) -> f32 {
@@ -86,8 +49,8 @@ fn water_column(behind: vec3<f32>, position: vec3<f32>, normal: vec3<f32>) -> f3
 
 fn water_environment(fallback: vec3<f32>, mirror: vec3<f32>, mirror_weight: f32,
                      world: vec3<f32>, direction: vec3<f32>) -> vec3<f32> {
-    let base = mix(fallback, mirror, mirror_weight);
-    if !procedural_clouds || frame.dimension != 0 || direction.y <= 0.0 {
+    var base = mix(fallback, mirror, mirror_weight);
+    if frame.dimension != 0 || direction.y <= -0.035 {
         return base;
     }
     var strength = 1.0 - mirror_weight;
@@ -100,19 +63,43 @@ fn water_environment(fallback: vec3<f32>, mirror: vec3<f32>, mirror_weight: f32,
         let gradient = fog - sky;
         let blend = clamp(dot(sample - sky, gradient) / max(dot(gradient, gradient), 0.00001), 0.0, 1.0);
         let error = length(sample - mix(sky, fog, blend));
-        strength += mirror_weight * (1.0 - smoothstep(0.014, 0.042, error));
+        let confidence = (1.0 - smoothstep(0.014, 0.052, error)) * smoothstep(-0.035, 0.012, direction.y);
+        strength += mirror_weight * confidence;
+        // The native gradient is not the sky we show in the main view.
+        // Blend before compositing clouds so the analytic and mirrored paths agree.
+        base = mix(mirror, fallback, strength);
     }
-    let cloud_steps = select(select(6u, 5u, quality_preset == PRESET_HIGH), 4u,
+    let cloud_steps = select(select(5u, 4u, quality_preset == PRESET_HIGH), 4u,
         quality_preset <= PRESET_BALANCED);
-    return clouded_environment(base, world, direction, strength, cloud_steps);
+    return clouded_from_dome(base, world, direction, strength, cloud_steps);
+}
+
+fn water_sun_image(alignment: f32, footprint: f32, elevation: f32) -> f32 {
+    // Angular width in reflected space. Convolve a finite bright core with
+    // the projected ripple footprint and conserve its energy in the distance.
+    let separation = max(1.0 - alignment, 0.0);
+    let variance = 0.0028 + 0.023 * min(footprint, 0.34);
+    let shape = variance / (variance + separation);
+    let sky_path = 1.0 - smoothstep(0.04, 0.12, separation);
+    let core = shape * shape * (0.0028 / variance);
+    let low = 1.0 - smoothstep(0.18, 0.78, elevation);
+    return sky_path * (0.34 * exp(-43.0 * separation) + core * (1.20 + 3.80 * low));
 }
 
 fn water_depth_tint(background: vec3<f32>, thickness: f32, sky_access: f32,
                     water_shadow: f32, position: vec3<f32>) -> vec3<f32> {
     let absorption = max(1.0 / water_clarity - 0.25, 0.0);
     let optical_depth = thickness * absorption;
-    var colour = background * exp(-WATER_ABSORPTION * optical_depth);
+    let transmission = exp(-WATER_ABSORPTION * optical_depth);
+    var colour = background * transmission;
     if optical_depth > 0.0 && sky_access > 0.0 {
+        // The opaque snapshot includes air between the camera and the water.
+        // Absorb the submerged part only. Otherwise a distant river becomes
+        // a dark cutout where the already fogged lakebed reaches the far plane.
+        let air = aerial_opacity(position);
+        if air > 0.0 {
+            colour += (1.0 - transmission) * air * aerial_radiance(position);
+        }
         let scatter_amount = (1.0 - exp(-0.22 * optical_depth)) * sky_access;
         let sun_shade = mix(0.45, 1.0, water_shadow);
         let aquatic_day = (0.32 + 0.68 * sun_shade * clear_weather())
@@ -120,7 +107,7 @@ fn water_depth_tint(background: vec3<f32>, thickness: f32, sky_access: f32,
         let aquatic_night = vec3<f32>(0.18, 0.28, 0.42) * max(night_brightness, 0.10);
         let aquatic_light = mix(aquatic_night, aquatic_day, daylight());
         let volume_colour = AQUATIC_WATER_SCATTER * aquatic_light;
-        colour = mix(colour, volume_colour, scatter_amount * 0.82 * surface_visibility(position));
+        colour = mix(colour, volume_colour, scatter_amount * 0.82 * (1.0 - air) * (1.0 - surface_fog_factor(position)));
     }
     return colour;
 }
@@ -154,18 +141,20 @@ fn shade_water(input: MaterialInput) -> Surface {
     }
     let cave = 1.0 - sky_access;
     let world = input.position + frame.camera_position;
-    if input.face != 1u {
-        let grazing = pow(1.0 - facing, 2.0);
+    let is_top = geometric.y > 0.2;
+    let is_bottom = geometric.y < -0.5;
+    if !is_top {
+        let grazing = (1.0 - facing) * (1.0 - facing);
         var opacity = mix(0.28, 0.16, sky_access) + 0.22 * grazing;
         let local = min(water_local_light(input) * 0.12, vec3<f32>(0.08));
         var sheet = WATER_SHEET_COLOUR * mix(1.0, 2.4, sky_access) + local * (0.32 + 0.68 * grazing);
-        if cave > 0.0 && input.face != 0u {
+        if cave > 0.0 && !is_bottom {
             let cave_lines = cave_water_texture(input, world, true);
             let line_strength = max(cave_lines.r, max(cave_lines.g, cave_lines.b));
             sheet += cave_lines * cave;
             opacity = min(opacity + line_strength * cave * 1.2, 0.82);
         }
-        let coverage = select(opacity, 0.4 * opacity, input.face == 0u);
+        let coverage = select(opacity, 0.4 * opacity, is_bottom);
         return Surface(vec4<f32>(surface_fog(sheet, input.position), coverage));
     }
     if frame.eye_in != 0u || geometric.y <= 0.0 {
@@ -178,8 +167,8 @@ fn shade_water(input: MaterialInput) -> Surface {
     let distance = length(input.position);
     // Use an anisotropic-aware projected footprint so oblique lake views keep smooth multi-scale waves
     // far past the shore, tapering gently into flat distant water without an abrupt cutoff.
-    let focal_pixels = max(frame.resolution.y * abs(frame.projection[1].y) * 0.5, 1.0);
-    let footprint = distance / (focal_pixels * pow(max(facing, 0.04), 0.52));
+    let focal_pixels = max(frame.resolution.y * length(transpose(frame.projection)[1].xyz) * 0.5, 1.0);
+    let footprint = distance / (focal_pixels * sqrt(max(facing, 0.04)));
     let dist_fade = exp(-max(distance - 18.0, 0.0) * 0.008) * (1.0 - smoothstep(130.0, 260.0, distance));
     let grazing_damp = mix(0.45, 1.0, smoothstep(0.015, 0.18, facing));
     let slope = water_ripple_slope(world.xz, frame.time, footprint)
@@ -190,7 +179,10 @@ fn shade_water(input: MaterialInput) -> Surface {
     let screen_fade = smoothstep(0.002, 0.06, edge);
     let depth = textureLoad(opaque_depth, original_texel, 0);
     var refracted_texel = original_texel;
-    var thickness = 0.0;
+    // A shallow viewing ray over open water can hit the view limit before
+    // reaching the lake bed. That column is deep. Treating it as empty
+    // shows the sky behind the water between individual stalks of kelp.
+    var thickness = 32.0 * sky_access * (1.0 - smoothstep(0.18, 0.42, facing));
     if depth > 0.0 {
         thickness = water_column(position_from_depth(original_uv, depth), input.position, geometric);
         let flat_ray = refract(-view, geometric, WATER_AIR_IOR_RATIO);
@@ -208,7 +200,11 @@ fn shade_water(input: MaterialInput) -> Surface {
             }
         }
     }
-    let water_shadow = select(1.0, shadow_visibility(input.position, geometric), sky_access > 0.0);
+    var path = LightPath(1.0, vec3<f32>(1.0), 0.0, 0.0);
+    if sky_access > 0.0 {
+        path = surface_light_path(input.position, geometric);
+    }
+    let water_shadow = path.visibility;
     var colour = water_depth_tint(textureLoad(opaque_color, refracted_texel, 0).rgb,
         thickness, sky_access, water_shadow, input.position);
     // A sheltered interface keeps its dark clear look while lighting up the animated water lines
@@ -241,16 +237,22 @@ fn shade_water(input: MaterialInput) -> Surface {
     }
     let seen = water_environment(environment_sky(reflected_direction), mirrored, mirror_weight,
         world, reflected_direction);
-    let fresnel = 0.0204 + 0.9796 * pow(1.0 - clamp(dot(view, normal), 0.0, 1.0), 5.0);
+    let fresnel_t = 1.0 - clamp(dot(view, normal), 0.0, 1.0);
+    let fresnel_t2 = fresnel_t * fresnel_t;
+    let fresnel = 0.0204 + 0.9796 * (fresnel_t2 * fresnel_t2 * fresnel_t);
     let reflected_visibility = sky_access * mix(above_horizon, 1.0, mirror_weight);
     colour = mix(colour, surface_fog(seen, input.position), fresnel * reflected_visibility);
     let alignment = max(dot(reflected_direction, frame.light_direction), 0.0);
-    let glint = 0.28 * pow(alignment, 48.0) + 0.95 * pow(alignment, 256.0);
-    let light_colour = mix(moonlight_colour(),
-        sun_colour() * sunlight_strength, sun_presence());
-    colour += light_colour * glint * celestial_weather() * sky_access * max(dot(normal, frame.light_direction), 0.0)
-        * water_shadow * surface_visibility(input.position)
-        * cloud_light_transmission(input.position, celestial_direction());
+    let glint = water_sun_image(alignment, footprint, frame.light_direction.y);
+    let ndl = max(dot(normal, frame.light_direction), 0.0);
+    if glint > 0.0001 && water_shadow > 0.0 && ndl > 0.0 {
+        let light_colour = mix(moonlight_colour(),
+            mix(sun_colour(), vec3<f32>(1.0), 0.54 * smoothstep(0.97, 0.999, alignment))
+                * sunlight_strength, sun_presence());
+        colour += light_colour * path.filter_rgb * glint * celestial_weather() * sky_access * ndl
+            * water_shadow * surface_visibility(input.position)
+            * cloud_light_transmission(input.position, celestial_direction());
+    }
     // Background/refraction is already included. Alpha 1 avoids blending it twice.
     return Surface(vec4<f32>(max(colour, vec3<f32>(0.0)), 1.0));
 }

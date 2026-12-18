@@ -1,0 +1,14 @@
+# Horizon packages the working tree byte for byte. Reproduce 0.8.1 on every OS.
+horizon_lighting/LICENSE text eol=lf
+horizon_lighting/**/*.wgsl text eol=lf
+horizon_lighting/horizon-shaders.toml text eol=crlf
+horizon_lighting/common.wgsl text eol=crlf
+horizon_lighting/lighting.wgsl text eol=crlf
+horizon_lighting/material.wgsl text eol=crlf
+horizon_lighting/water.wgsl text eol=crlf
+horizon_lighting/post/composite.wgsl text eol=crlf
+horizon_lighting/post/contact_ao.wgsl text eol=crlf
+*.hshader binary
+
+# The timing report verifies the camera script's SHA-256.
+tools/scenes/benchmark.ctl text eol=lf

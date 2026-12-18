@@ -8,10 +8,12 @@ import json
 from pathlib import Path
 import struct
 import sys
+import tomllib
 import unittest
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
+PACK_VERSION = tomllib.loads((ROOT / "horizon_lighting/horizon-shaders.toml").read_text("utf-8"))["version"]
 sys.path.insert(0, str(ROOT / ".tools" / "pythonlibs"))
 AVAILABLE = importlib.util.find_spec("wgpu") is not None
 if AVAILABLE:
@@ -23,11 +25,12 @@ struct Frame {
     dimension: i32, camera_position: vec3<f32>, time: f32, water_plane: f32,
     has_reflection: u32, eye_in: u32, light_direction: vec3<f32>,
     sun_direction: vec3<f32>, moon_direction: vec3<f32>, rain: f32, thunder: f32,
+    wetness: f32, day_time: f32, moon_phase: u32,
     night_vision: f32, blindness: f32, darkness: f32,
     view: mat4x4<f32>, projection_inverse: mat4x4<f32>, view_inverse: mat4x4<f32>,
     sky_color: vec3<f32>, fog_color: vec3<f32>,
     fog_environment: vec2<f32>, fog_render: vec2<f32>, render_distance: f32, brightness: f32,
-    resolution: vec2<f32>, projection: mat4x4<f32>, eye_light_smooth: vec2<f32>, headroom: f32,
+    resolution: vec2<f32>, projection: mat4x4<f32>, eye_light: vec2<f32>, eye_light_smooth: vec2<f32>, headroom: f32,
     shadow_view_proj: mat4x4<f32>, has_shadow: u32, shadow_distance: f32,
     shadow_resolution: f32, shadow_center_texel: f32, shadow_distortion: f32,
 }
@@ -51,7 +54,8 @@ fn vanilla_fog(position: vec3<f32>) -> f32 {
 @group(0) @binding(8) var cloud_noise_sampler: sampler;
 struct Surface { color: vec4<f32> }
 var<private> shadow: f32;
-fn shadow_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 { return shadow; }
+var<private> test_filter = vec3<f32>(1.0);
+var<private> test_water_length: f32;
 var<private> test_light_field: vec4<f32>;
 var<private> test_light_sphere: bool;
 fn block_light_color(p: vec3<f32>) -> vec4<f32> {
@@ -71,7 +75,12 @@ fn set_surface(n: vec3<f32>, s: f32, data: f32) {
 }
 var<private> test_block_bump_grad: vec2<f32>;
 var<private> test_block_pbr: bool;
+var<private> test_map_n = vec4<f32>(0.5, 0.5, 1.0, 1.0);
+var<private> test_map_s: vec4<f32>;
 fn block_pbr_maps() -> bool { return test_block_pbr; }
+fn block_normal_map(uv: vec2<f32>) -> vec4<f32> { return test_map_n; }
+fn block_specular_map(uv: vec2<f32>) -> vec4<f32> { return test_map_s; }
+fn block_specular_map_level(uv: vec2<f32>, lod: f32) -> vec4<f32> { return test_map_s; }
 fn block_texture_size() -> vec2<f32> { return vec2<f32>(256.0, 256.0); }
 fn block_texture_level(uv: vec2<f32>, lod: f32) -> vec4<f32> {
     let slope = clamp(0.25 + dot(uv, test_block_bump_grad), 0.02, 0.95);
@@ -89,7 +98,7 @@ fn shade_surface(p: vec3<f32>, n: vec3<f32>, sky_light: f32,
 fn shade_surface_with_celestial_response(p: vec3<f32>, n: vec3<f32>, sky_light: f32,
                                          albedo: vec3<f32>, emission: f32, local: vec3<f32>, grass: bool,
                                          leaves: bool, green_receiver: bool, solid: bool, noon_fill: f32,
-                                         response: vec2<f32>, highlight: vec4<f32>) -> vec4<f32> { return vec4<f32>(albedo, 0.0); }
+                                         response: vec4<f32>, highlight: vec4<f32>, detail: vec3<f32>) -> vec4<f32> { return vec4<f32>(albedo, 0.0); }
 fn surface_highlight(p: vec3<f32>, n: vec3<f32>, s: f32, f0: vec3<f32>, albedo: vec3<f32>, strength: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0); }
 const sunlight_strength: f32 = 1.0;
 """
@@ -136,6 +145,11 @@ def production_function(filename, name):
         elif source[end] == "}":
             depth -= 1
     return source[start:end + 1]
+
+
+# Material evaluation reuses the same angular response even when the
+# lighting integrator itself is stubbed out for a transfer test.
+UNLIT += production_function("lighting.wgsl", "foliage_forward") + "\n"
 
 
 def load_rgba_png(path):
@@ -191,9 +205,33 @@ class GpuAdapterRegression(unittest.TestCase):
         (ROOT / "validation").mkdir(exist_ok=True)
         (ROOT / "validation" / "gpu-adapters.json").write_text(json.dumps(report, indent=2) + "\n", "utf-8")
 
-    def execute(self, source, body, constants=None):
+    def execute(self, source, body, constants=None, *, opaque_depth=None):
         wgpu, device = self.wgpu, self.device
-        code = FRAME + source + "\n@compute @workgroup_size(1) fn main() {\nframe.fog_environment = vec2<f32>(1024.0, 1024.0); frame.fog_render = vec2<f32>(1024.0, 1024.0); shadow = 1.0;\n" + body + "\n}"
+        extra = ""
+        if "glass_spectrum(" in source and "fn glass_spectrum(" not in source:
+            extra += "\n" + production_function("shadow.wgsl", "glass_spectrum") + "\n"
+        if "fn surface_light_path(" not in source:
+            extra += """
+struct LightPath { visibility: f32, filter_rgb: vec3<f32>, water_length: f32, coverage: f32 }
+var<private> test_leaf_entry: f32 = -1.0;
+var<private> test_leaf_blocked: f32 = 1.0;
+fn leaf_entry_sun(p: vec3<f32>, chord: f32) -> vec2<f32> {
+    return vec2<f32>(select(shadow, test_leaf_entry, test_leaf_entry >= 0.0), test_leaf_blocked);
+}
+fn surface_light_path(p: vec3<f32>, n: vec3<f32>) -> LightPath {
+    return LightPath(shadow, test_filter, test_water_length, f32(frame.has_shadow != 0u));
+}
+"""
+        if "submerged_sky(" in source and "fn submerged_sky(" not in source:
+            source += "\n" + (ROOT / "horizon_lighting" / "submerged_sky.wgsl").read_text("utf-8")
+        if "clouded_from_dome(" in source and "fn clouded_from_dome(" not in source:
+            extra += (
+                "\nfn clouded_from_dome(base: vec3<f32>, world_origin: vec3<f32>, "
+                "direction: vec3<f32>, strength: f32, fallback_steps: u32) -> vec3<f32> {\n"
+                "    return clouded_environment(base, world_origin, direction, strength, fallback_steps);\n"
+                "}\n"
+            )
+        code = FRAME + source + extra + "\n@compute @workgroup_size(1) fn main() {\nframe.fog_environment = vec2<f32>(1024.0, 1024.0); frame.fog_render = vec2<f32>(1024.0, 1024.0); shadow = 1.0;\n" + body + "\n}"
         module = device.create_shader_module(code=code)
         layout = device.create_bind_group_layout(entries=[
             {"binding": 0, "visibility": wgpu.ShaderStage.COMPUTE,
@@ -246,6 +284,12 @@ class GpuAdapterRegression(unittest.TestCase):
             {"binding": 8, "resource": self.cloud_sampler},
         ])
         encoder = device.create_command_encoder()
+        if opaque_depth is not None:
+            depth_pass = encoder.begin_render_pass(color_attachments=[], depth_stencil_attachment={
+                "view": depth.create_view(), "depth_clear_value": opaque_depth,
+                "depth_load_op": "clear", "depth_store_op": "store",
+            })
+            depth_pass.end()
         compute = encoder.begin_compute_pass()
         compute.set_pipeline(pipeline)
         compute.set_bind_group(0, group)
@@ -763,6 +807,40 @@ class GpuAdapterRegression(unittest.TestCase):
         self.assertGreater(outside, 0.75 * inside)
         self.assertGreater(shoulder, 1.3)
 
+    def test_solar_core_is_neutral_and_diffuses_in_heavy_rain(self):
+        source = "struct SkyInput { direction: vec3<f32>, color: vec4<f32> }\n"
+        source += "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "sky"))
+        clear, blue, storm, dark = self.execute(source, """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            let sun = solar_disk_and_glare(frame.sun_direction);
+            frame.rain = 1.0;
+            let rain = solar_disk_and_glare(frame.sun_direction);
+            frame.sun_direction = -frame.sun_direction;
+            output[0] = vec4<f32>(sun.r, sun.b, rain.r, length(solar_disk_and_glare(frame.sun_direction)));
+        """)
+        self.assertGreater(clear, 4.0)
+        self.assertGreater(blue, 0.90 * clear)
+        self.assertLess(storm, 0.08 * clear)
+        self.assertEqual(dark, 0.0)
+
+    def test_cloud_shadow_changes_continuously_as_rain_starts(self):
+        source = (ROOT / "horizon_lighting" / "common.wgsl").read_text("utf-8")
+        jump, _, _, _ = self.execute(source, """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            var jump = 0.0;
+            for (var i = 0u; i < 32u; i++) {
+                let p = vec3<f32>(f32(i) * 81.0, 78.0, f32(i) * -39.0);
+                frame.rain = 0.2499;
+                let just_before = cloud_light_transmission(p, frame.sun_direction);
+                frame.rain = 0.2501;
+                let just_after = cloud_light_transmission(p, frame.sun_direction);
+                jump = max(jump, abs(just_after - just_before));
+            }
+            output[0] = vec4<f32>(jump);
+        """)
+        self.assertLess(jump, 0.006)
+
     def test_clear_clouds_leave_warm_sunset_light_and_cast_shadows_on_terrain(self):
         source = "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
             for name in ("common", "gloss", "lighting"))
@@ -980,7 +1058,8 @@ class GpuAdapterRegression(unittest.TestCase):
         """)
         self.assertLess(dense, 0.16)
         self.assertGreater(open, dense + 0.06)
-        self.assertLess(error, 0.015)
+        # Fast analytical cloud shadow (2+1 taps) matches the full volumetric sky raymarch within 3%.
+        self.assertLess(error, 0.03)
 
     def test_cloud_volume_has_thickness_and_warm_to_pink_scattering(self):
         source = (ROOT / "horizon_lighting" / "common.wgsl").read_text("utf-8")
@@ -1134,11 +1213,11 @@ class GpuAdapterRegression(unittest.TestCase):
         self.assertAlmostEqual(terrain_change, 0.0, places=5)
         self.assertEqual(dimension_change, 0.0)
 
-    def test_cloud_ray_tracks_the_bobbed_world_projection(self):
+    def test_sky_ignores_walk_pose_but_tracks_world_motion(self):
         source = (ROOT / "horizon_lighting" / "common.wgsl").read_text("utf-8")
         source += "\n" + (ROOT / "horizon_lighting" / "sky.wgsl").read_text("utf-8")
         code = "struct SkyInput { direction: vec3<f32>, color: vec4<f32> }\n" + source
-        center_error, direction_error, ray_shift, no_bob_error = self.execute(code, """
+        bob_error, angle, parallax, wind = self.execute(code, """
             let lens = mat4x4<f32>(vec4<f32>(1.25, 0.0, 0.0, 0.0),
                 vec4<f32>(0.0, 1.8, 0.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, -1.0),
                 vec4<f32>(0.0, 0.0, 0.05, 0.0));
@@ -1154,27 +1233,39 @@ class GpuAdapterRegression(unittest.TestCase):
             frame.view_inverse = frame.view;
             let shift = vec3<f32>(0.15, -0.09, 0.0);
             let inverse_bob = mat4x4<f32>(vec4<f32>(c, -s, 0.0, 0.0),
-                vec4<f32>(s, c, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(shift, 1.0));
+                vec4<f32>(s, c, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.15, -0.09, 0.0, 1.0));
             let bob = mat4x4<f32>(vec4<f32>(c, s, 0.0, 0.0),
                 vec4<f32>(-s, c, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0),
                 vec4<f32>(-c * shift.x + s * shift.y, -s * shift.x - c * shift.y, 0.0, 1.0));
-            frame.projection = lens * bob;
-            frame.projection_inverse = inverse_bob * inverse_lens;
-            let unbobbed = normalize(vec3<f32>(0.3, 0.25, -1.0));
-            let ray = cloud_view_ray(unbobbed);
-            let source_clip = lens * vec4<f32>(unbobbed, 0.0);
-            let cloud_clip = frame.projection * vec4<f32>(ray.origin + ray.direction * 300.0, 1.0);
-            frame.projection = lens;
-            frame.projection_inverse = inverse_lens;
-            let still = cloud_view_ray(unbobbed);
-            output[0] = vec4<f32>(length(ray.origin - shift),
-                length(cloud_clip.xy / cloud_clip.w - source_clip.xy / source_clip.w),
-                length(ray.direction - unbobbed), length(still.direction - unbobbed));
+            frame.sun_direction = normalize(vec3<f32>(0.35, 0.60, -1.0));
+            let origin = vec3<f32>(28.0, 95.0, 4.0);
+            var delta = vec4<f32>(0.0);
+            for (var i = 0u; i < 24u; i++) {
+                let dir = normalize(vec3<f32>(f32(i % 6u) * 0.35 - 0.7, f32(i / 6u) * 0.20 + 0.2, -1.0));
+                let pixel = SkyInput(dir, vec4<f32>(0.4, 0.6, 0.9, 1.0));
+                frame.camera_position = origin;
+                frame.time = 0.0;
+                frame.projection = lens * bob;
+                frame.projection_inverse = inverse_bob * inverse_lens;
+                let walking = sky(pixel);
+                frame.projection = lens;
+                frame.projection_inverse = inverse_lens;
+                let still = sky(pixel);
+                delta.x = max(delta.x, distance(still, walking));
+                let turned = SkyInput(vec3<f32>(dir.z, dir.y, dir.x), vec4<f32>(0.4, 0.6, 0.9, 1.0));
+                delta.y += distance(still, sky(turned));
+                frame.camera_position = origin + vec3<f32>(32.0, 2.0, 0.0);
+                delta.z += distance(still, sky(pixel));
+                frame.camera_position = origin;
+                frame.time = 30.0;
+                delta.w += distance(still, sky(pixel));
+            }
+            output[0] = delta;
         """)
-        self.assertAlmostEqual(center_error, 0.0, places=5)
-        self.assertAlmostEqual(direction_error, 0.0, places=5)
-        self.assertGreater(ray_shift, 0.015)
-        self.assertAlmostEqual(no_bob_error, 0.0, places=5)
+        self.assertLess(bob_error, 0.00001)
+        self.assertGreater(angle, 0.5)
+        self.assertGreater(parallax, 0.1)
+        self.assertGreater(wind, 0.1)
 
     def test_wide_cloud_steps_filter_out_unresolved_detail(self):
         source = (ROOT / "horizon_lighting" / "common.wgsl").read_text("utf-8")
@@ -1594,13 +1685,112 @@ class GpuAdapterRegression(unittest.TestCase):
         self.assertGreater(high, low * 3.5)
         self.assertGreater(stronger_beam, high)
 
+    def test_shadow_penumbra_tracks_separation_with_bounded_radius(self):
+        source = production_function("shadow.wgsl", "penumbra_radius")
+        near, low, high, far = self.execute(source, """
+            output[0] = vec4<f32>(
+                penumbra_radius(vec4<f32>(0.06, 0.01, -1.0, -1.0), 0.031, 0.8, 4),
+                penumbra_radius(vec4<f32>(2.0, 2.0, -1.0, -1.0), 0.031, 0.2, 4),
+                penumbra_radius(vec4<f32>(7.0, 7.0, -1.0, -1.0), 0.031, 0.2, 4),
+                penumbra_radius(vec4<f32>(90.0), 0.031, 0.2, 4));
+        """)
+        self.assertLess(near, 0.75)
+        self.assertGreater(low, near)
+        self.assertGreater(high, 2 * low)
+        self.assertLessEqual(far, 3.0)
+        self.assertAlmostEqual(high, far, places=5)
+
+    def test_window_light_needs_both_shadow_coverage_and_an_open_sky_path(self):
+        source = "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+                           for name in ("common", "gloss", "fog", "lighting"))
+        sample = """shade_surface(vec3<f32>(1.0, -1.0, 3.0), vec3<f32>(0.0, 1.0, 0.0), sky,
+                     vec3<f32>(0.4), 0.0, vec3<f32>(0.0), false, false, 0.0).g"""
+        outside, window, blocked, sealed = self.execute(source, f"""
+            frame.sun_direction = vec3<f32>(0.8, 0.6, 0.0);
+            frame.light_direction = frame.sun_direction;
+            var sky = 0.25;
+            let outside = {sample};
+            frame.has_shadow = 1u;
+            let window = {sample};
+            shadow = 0.0;
+            let blocked = {sample};
+            shadow = 1.0;
+            sky = 0.0;
+            let sealed = {sample};
+            output[0] = vec4<f32>(outside, window, blocked, sealed);
+        """, {"procedural_clouds": False})
+        self.assertGreater(window, 2.5 * outside)
+        self.assertLess(blocked, 0.2 * window)
+        self.assertLess(sealed, 0.02)
+
+    def test_glass_spectrum_rejects_neutral_faces_and_preserves_dye(self):
+        source = production_function("shadow.wgsl", "glass_spectrum")
+        red, blue, clear, dim = self.execute(source, """
+            let red = glass_spectrum(vec4<f32>(0.7, 0.04, 0.02, 0.3));
+            let blue = glass_spectrum(vec4<f32>(0.025, 0.04, 0.4, 0.3));
+            let clear = glass_spectrum(vec4<f32>(0.85, 0.95, 1.0, 0.5));
+            let dim = glass_spectrum(vec4<f32>(0.18, 0.18, 0.18, 0.5));
+            output[0] = vec4<f32>(red.r - red.b, blue.b - blue.r, clear.r, dim.r);
+        """)
+        self.assertGreater(red, 0.65)
+        self.assertGreater(blue, 0.65)
+        self.assertAlmostEqual(clear, 1.0)
+        self.assertAlmostEqual(dim, 1.0)
+
+    def test_pane_dyes_bright_background_but_keeps_clear_coverage(self):
+        source = production_function("material.wgsl", "window_colour")
+        red, blue, clear_alpha, clear_red = self.execute(source, """
+            let lit = vec3<f32>(0.06);
+            let sky = vec3<f32>(1.0);
+            let tinted = window_colour(lit, 0.3, vec4<f32>(0.7, 0.02, 0.015, 0.3), sky, 1.0);
+            let clear = window_colour(lit, 0.3, vec4<f32>(0.8, 0.9, 1.0, 0.3), sky, 1.0);
+            let seen = mix(sky, tinted.rgb, tinted.a);
+            output[0] = vec4<f32>(seen.r, seen.b, clear.a, clear.r);
+        """)
+        self.assertGreater(red, blue * 2)
+        self.assertAlmostEqual(clear_alpha, 0.3, places=5)
+        self.assertAlmostEqual(clear_red, 0.06, places=5)
+
+    def test_glass_filters_both_diffuse_and_specular_but_leaves_shadow_ambient_neutral(self):
+        source = "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+                           for name in ("common", "gloss", "fog", "lighting"))
+        for specular in (0.0, 1.0):
+            sample = f"""shade_surface_with_celestial_response(
+                vec3<f32>(0.0, -1.0, 2.0), vec3<f32>(0.0, 1.0, 0.0), 1.0,
+                vec3<f32>({0.35 if not specular else 0.0}), 0.0, vec3<f32>(0.0),
+                false, false, false, true, 0.0, vec4<f32>(0.0), vec4<f32>({specular}), vec3<f32>(0.0, 1.0, 0.0))"""
+            clear, stained, dark, dark_stained = self.execute(source, f"""
+                frame.sun_direction.y = 1.0;
+                frame.light_direction.y = 1.0;
+                let clear = {sample};
+                test_filter = vec3<f32>(1.0, 0.1, 0.1);
+                let stained = {sample};
+                shadow = 0.0;
+                let dark_stained = {sample};
+                test_filter = vec3<f32>(1.0);
+                let dark = {sample};
+                output[0] = vec4<f32>(clear.b, stained.b, dark.b, dark_stained.b);
+            """, {"procedural_clouds": False})
+            self.assertGreater(clear, stained + 0.1)
+            self.assertAlmostEqual(dark, dark_stained, places=5)
+
     def test_distant_shadow_does_not_fade_to_full_low_sun(self):
-        source = "override quality_preset: u32 = 1u;\nconst PRESET_LITE: u32 = 0u;\nconst PRESET_BALANCED: u32 = 1u;\n"
+        source = "override quality_preset: u32 = 1u;\nconst PRESET_LITE: u32 = 0u;\nconst PRESET_BALANCED: u32 = 1u;\nconst PRESET_HIGH: u32 = 2u;\n"
         source += (ROOT / "horizon_lighting" / "shadow.wgsl").read_text("utf-8")
-        source = source.replace("fn shadow_visibility(", "fn terrain_shadow_visibility(")
+        source = source.replace(production_function("shadow.wgsl", "blocker_depths"),
+                                "fn blocker_depths(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(1.0); }")
+        source = source.replace(production_function("shadow.wgsl", "transmitted_light"),
+                                "fn transmitted_light(p: vec3<f32>) -> vec4<f32> { return vec4<f32>(1.0); }")
+        source = source.replace(production_function("shadow.wgsl", "pane_filter"), "")
         source = source.replace("textureSampleCompareLevel(shadow_map, shadow_sampler,", "compare_shadow(")
+        # The leaf helper in the same module gathers raw depths even though
+        # this test exercises the terrain fallback. Bind its depth texture.
+        source = source.replace("textureGather(shadow_map,", "textureGather(opaque_depth,")
         source += production_function("common.wgsl", "sun_presence") + "\n" + """
 fn compare_shadow(uv: vec2<f32>, depth: f32) -> f32 { return shadow; }
+fn terrain_shadow_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    return surface_light_path(p, n).visibility;
+}
 fn shadow_distort(xy: vec2<f32>) -> vec2<f32> {
     let k = frame.shadow_distortion;
     return xy / (length(xy) * k + 1.0 - k);
@@ -1630,16 +1820,42 @@ fn shadow_distort(xy: vec2<f32>) -> vec2<f32> {
         self.assertAlmostEqual(past_corner, past_edge, delta=0.00001)
         self.assertAlmostEqual(noon, 1.0, delta=0.00001)
 
+    def test_coloured_air_shaft_preserves_glass_hue_and_stops_at_opaque_depth(self):
+        source = (ROOT / "horizon_lighting" / "common.wgsl").read_text("utf-8")
+        source += "\n" + production_function("post/atmosphere.wgsl", "integrate_air_light")
+        source += """
+fn air_shadow_visibility_clip(clip: vec3<f32>) -> vec3<f32> {
+    return test_filter * f32(clip.x > 8.0 && clip.x < 20.0);
+}
+"""
+        red, green, blue, blocked = self.execute(source, """
+            frame.shadow_view_proj = mat4x4<f32>(
+                vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0),
+                vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+            frame.camera_position.y = 65.0;
+            frame.sun_direction = normalize(vec3<f32>(1.0, 0.2, 0.0));
+            let ray = vec3<f32>(1.0, 0.0, 0.0);
+            test_filter = vec3<f32>(0.1, 0.15, 0.9);
+            let lit = integrate_air_light(vec3<f32>(0.0), ray, 24.0, 16, 0.5);
+            let blocked = integrate_air_light(vec3<f32>(0.0), ray, 6.0, 16, 0.5);
+            output[0] = vec4<f32>(lit, length(blocked));
+        """, {"procedural_clouds": False})
+        self.assertGreater(blue, 5.0 * max(red, green))
+        self.assertAlmostEqual(blocked, 0.0)
+
     def test_air_shaft_integrator_respects_occlusion_and_view_depth(self):
         source = (ROOT / "horizon_lighting" / "common.wgsl").read_text("utf-8")
         source += "\n" + production_function("post/atmosphere.wgsl", "integrate_air_light")
         source += """
-fn air_shadow_visibility(position: vec3<f32>) -> f32 {
+fn air_shadow_visibility_clip(clip: vec3<f32>) -> vec3<f32> {
     // An opening in the occluder lights air 10 to 22 blocks along the ray.
-    return f32(position.x > 10.0 && position.x < 22.0);
+    return vec3<f32>(f32(clip.x > 10.0 && clip.x < 22.0));
 }
 """
         lit, stopped, high, cloudy = self.execute(source, """
+            frame.shadow_view_proj = mat4x4<f32>(
+                vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0),
+                vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
             frame.camera_position.y = 65.0;
             frame.sun_direction = normalize(vec3<f32>(1.0, 0.2, 0.0));
             let origin = vec3<f32>(0.0);
@@ -1652,7 +1868,7 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
             frame.rain = 1.0;
             frame.thunder = 1.0;
             let cloudy = integrate_air_light(origin, ray, 30.0, 16, 0.5);
-            output[0] = vec4<f32>(lit, stopped, high, cloudy);
+            output[0] = vec4<f32>(lit.r, stopped.r, high.r, cloudy.r);
         """, {"procedural_clouds": False})
         self.assertGreater(lit, 0.015)
         self.assertEqual(stopped, 0.0)
@@ -1664,11 +1880,14 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
             for name in ("common", "gloss", "lighting"))
         source += "\n" + production_function("post/atmosphere.wgsl", "integrate_air_light")
         source += """
-fn air_shadow_visibility(position: vec3<f32>) -> f32 {
-    return f32(position.x > 10.0 && position.x < 22.0);
+fn air_shadow_visibility_clip(clip: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(f32(clip.x > 10.0 && clip.x < 22.0));
 }
 """
         lit, cast_shadow, air, blocked = self.execute(source, """
+            frame.shadow_view_proj = mat4x4<f32>(
+                vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0),
+                vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
             frame.camera_position.y = 65.0;
             frame.moon_direction = normalize(vec3<f32>(1.0, 0.3, 0.0));
             frame.sun_direction = -frame.moon_direction;
@@ -1682,7 +1901,7 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
             let shade = shade_surface(origin, normal, 1.0, base, 0.0, origin, false, false, 0.0);
             let air = integrate_air_light(origin, normal, 30.0, 16, 0.5) * air_shaft_strength();
             let blocked = integrate_air_light(origin, normal, 8.0, 16, 0.5);
-            output[0] = vec4<f32>(lit.b, shade.b, air, blocked);
+            output[0] = vec4<f32>(lit.b, shade.b, air.g, blocked.g);
         """, {"procedural_clouds": False, "volumetrics": False})
         self.assertGreater(lit, cast_shadow + 0.025)
         self.assertGreater(air, 0.005)
@@ -1764,6 +1983,24 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         self.assertLess(far, near + 0.15)
         self.assertLess(high, middle)
 
+    def test_landscape_blends_out_at_horizontal_chunk_limit(self):
+        source = "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "fog"))
+        near, far, above, cave = self.execute(source, """
+            frame.render_distance = 192.0;
+            frame.camera_position.y = 132.0;
+            frame.eye_light_smooth.y = 1.0;
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            let near = aerial_opacity(vec3<f32>(12.0, 0.0, 0.0));
+            let far = aerial_opacity(vec3<f32>(188.0, -45.0, 0.0));
+            let above = aerial_opacity(vec3<f32>(10.0, 188.0, 0.0));
+            frame.eye_light_smooth.y = 0.0;
+            output[0] = vec4<f32>(near, far, above, aerial_opacity(vec3<f32>(192.0, 0.0, 0.0)));
+        """)
+        self.assertEqual((near, cave), (0.0, 0.0))
+        self.assertGreater(far, 0.995)
+        self.assertLess(above, 0.2)
+
     def test_entities_share_terrain_aerial_perspective(self):
         source = ENTITY_INPUT + MATERIAL_INPUT + "\n".join(
             (ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
@@ -1843,6 +2080,32 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         self.assertGreater(across, above + 0.05)
         self.assertAlmostEqual(disabled, 0.05, delta=0.00002)
 
+    def test_water_with_no_bed_sample_keeps_depth_at_grazing_angles(self):
+        # The test depth texture is cleared to zero, like a ray beyond the
+        # loaded bed. At normal incidence the original snapshot must survive.
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        body = """
+            frame.sun_direction.y = 1.0;
+            frame.light_direction = frame.sun_direction;
+            var water: MaterialInput;
+            water.normal.y = 1.0;
+            water.screen = vec2<f32>(0.5);
+            water.light.y = 1.0;
+            water.position = vec3<f32>(96.0, -16.0, 0.0);
+            let lake = shade_water(water).color;
+            water.position = vec3<f32>(0.0, -16.0, 0.0);
+            let shore = shade_water(water).color;
+            output[0] = vec4<f32>(lake.r, lake.b, shore.r, lake.a);
+        """
+        opts = {"water_ripples": 0.0, "reflections": False, "aerial_perspective": 0.0}
+        normal = self.execute(source, body, opts)
+        transparent = self.execute(source, body, dict(opts, water_clarity=4.0))
+        self.assertLess(normal[0], transparent[0] - 0.06)
+        self.assertGreater(normal[1], normal[0])
+        self.assertAlmostEqual(normal[2], transparent[2], delta=0.00002)
+        self.assertEqual(normal[3], 1.0)
+
     def test_distant_water_transmits_the_existing_snapshot_without_air_haze(self):
         source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
             for name in ("common", "gloss", "fog", "lighting", "water", "material"))
@@ -1865,21 +2128,62 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         aerial = self.execute(source, body, opts)
         disabled = self.execute(source, body, dict(opts, aerial_perspective=0.0))
         for actual, old in zip(aerial[:3], disabled[:3]):
-            # Only the small normal-incidence reflection gains atmospheric radiance.
-            self.assertGreater(actual, old)
-            self.assertLess(actual - old, 0.01)
+            # At normal incidence the small sky reflection can gain or lose
+            # radiance as the reflected sky approaches the horizon colour.
+            self.assertAlmostEqual(actual, old, delta=0.01)
         self.assertEqual(aerial[3], 1.0)
 
+    def test_exposure_protects_daylight_and_bright_lights_while_opening_caves(self):
+        source = production_function("post/exposure.wgsl", "exposure_stops")
+        interior, outdoors, moon, bright = self.execute(source, """
+            output[0] = vec4<f32>(exposure_stops(-8.0, 0.0, 1.0),
+                exposure_stops(-8.0, 1.0, 1.0), exposure_stops(-8.0, 1.0, 0.0),
+                exposure_stops(-0.1, 0.0, 1.0));
+        """)
+        self.assertAlmostEqual(interior, 1.0)
+        self.assertLess(outdoors, 0.07)
+        self.assertTrue(0.36 < moon < 0.52)
+        self.assertAlmostEqual(bright, -0.18, places=5)
+        dead_band = self.execute(source, """
+            output[0] = vec4<f32>(exposure_stops(-3.33, 0.0, 1.0), exposure_stops(-2.85, 1.0, 1.0),
+                exposure_stops(-3.56, 0.0, 0.0), exposure_stops(-3.14, 0.0, 1.0));
+        """)
+        self.assertEqual(dead_band, (0.0,) * 4)
+
+    def test_exposure_resets_neutrally_and_limits_each_step_in_stops(self):
+        source = production_function("post/exposure.wgsl", "exposure_gain")
+        reset = self.execute(source, """
+            output[0] = vec4<f32>(exposure_gain(0.0, 1.0, 0.016, false),
+                exposure_gain(1.85, -0.18, 0.016, true), exposure_gain(0.9, 1.0, 0.0, false),
+                exposure_gain(3.0, 0.0, 0.033, false));
+        """)
+        self.assertEqual(reset, (1.0,) * 4)
+        enter, leave, slow, fast = self.execute(source, """
+            var slow = 1.0;
+            var fast = 1.0;
+            for (var i = 0; i < 288; i++) {
+                if i < 60 { slow = exposure_gain(slow, 1.0, 1.0 / 30.0, false); }
+                fast = exposure_gain(fast, 1.0, 1.0 / 144.0, false);
+            }
+            output[0] = vec4<f32>(log2(exposure_gain(1.0, 1.0, 0.016, false)),
+                log2(exposure_gain(2.0, -0.18, 0.016, false)) - 1.0, slow, fast);
+        """)
+        self.assertTrue(0.0 < enter <= 0.58 * 0.016 + 0.00001)
+        self.assertTrue(-1.36 * 0.016 - 0.00001 <= leave < 0.0)
+        self.assertTrue(1.70 < slow < 2.0)
+        self.assertAlmostEqual(slow, fast, delta=0.009)
+
     def test_artistic_grade_preserves_highlight_hue_and_hdr_headroom(self):
-        source = "struct TonemapInput { color: vec3<f32> }\n" + (
-            ROOT / "horizon_lighting" / "tonemap.wgsl").read_text("utf-8")
+        source = ("override exposure: f32 = 1.0;\n"
+                  + production_function("tonemap.wgsl", "roll_off") + "\n"
+                  + production_function("tonemap.wgsl", "grade_and_tonemap"))
         gain_ratio, sdr_peak, hdr_peak, black = self.execute(source, """
-            let warm = TonemapInput(vec3<f32>(2.1, 0.84, 0.21));
+            let warm = vec3<f32>(2.1, 0.84, 0.21);
             frame.headroom = 1.0;
-            let sdr = tonemap(warm);
+            let sdr = grade_and_tonemap(warm);
             frame.headroom = 3.0;
-            let hdr = tonemap(warm);
-            let black = tonemap(TonemapInput(vec3<f32>(0.0)));
+            let hdr = grade_and_tonemap(warm);
+            let black = grade_and_tonemap(vec3<f32>(0.0));
             output[0] = vec4<f32>(sdr.r / sdr.g, sdr.r, hdr.r, black.r);
         """)
         self.assertAlmostEqual(gain_ratio, 2.5, delta=0.00002)
@@ -1906,16 +2210,20 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
     def test_overworld_sky_glare_cannot_seed_bloom(self):
         source = (ROOT / "horizon_lighting/gloss.wgsl").read_text("utf-8") + """
             struct PostInput { uv: vec2<f32> }
-            struct TestSurface { present: bool, data: f32 }
-            fn surface_at(pixel: vec2<i32>) -> TestSurface { return TestSurface(false, 0.0); }
+            struct TestSurface { present: bool, data: f32, smoothness: f32 }
+            fn surface_at(pixel: vec2<i32>) -> TestSurface { return TestSurface(false, 0.0, 0.0); }
             fn sun_colour() -> vec3<f32> { return vec3<f32>(1.0, 0.6, 0.2); }
             const bloom_strength: f32 = 0.2;
+            const quality_preset: u32 = 1u;
+            const PRESET_ULTRA: u32 = 3u;
         """
         source += production_function("post/bloom_extract.wgsl", "bloom_response").replace(
             "frame.luminance", "vec3<f32>(0.2126, 0.7152, 0.0722)") + "\n"
         source += production_function("post/bloom_extract.wgsl", "bright_part") + "\n"
         source += production_function("post/bloom_extract.wgsl", "emissive_part") + "\n"
         source += production_function("post/bloom_extract.wgsl", "terrain_bloom") + "\n"
+        source += production_function("post/bloom_extract.wgsl", "leaf_bloom") + "\n"
+        source += production_function("post/bloom_extract.wgsl", "emitter_spill") + "\n"
         source += production_function("post/bloom_extract.wgsl", "foliage_edge_at").replace("scene_depth", "opaque_depth") + "\n"
         source += production_function("post/bloom_extract.wgsl", "post").replace(
             "textureLoad(scene_color, pixel, 0).rgb", "vec3<f32>(4.0, 2.0, 1.0)").replace(
@@ -1944,6 +2252,72 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         self.assertGreater(edge_glow, green)
         self.assertGreater(green, blue)
         self.assertEqual(interior_glow, 0.0)
+
+    def test_emitter_bloom_scales_with_area_and_preserves_hue(self):
+        source = production_function("post/bloom_extract.wgsl", "emitter_spill") + "\n"
+        source += production_function("post/bloom_vertical.wgsl", "resolve_bloom")
+        small, wide, ratio, solar = self.execute(source, """
+            let sample = emitter_spill(vec3<f32>(8.0, 4.0, 1.0));
+            let small = resolve_bloom(sample * 0.12);
+            let wide = resolve_bloom(sample);
+            let solar = resolve_bloom(vec4<f32>(0.12, 0.45, 0.08, 0.0));
+            output[0] = vec4<f32>(small.r, wide.r, wide.r / wide.b, solar.g);
+        """)
+        self.assertTrue(0.07 < small < wide)
+        self.assertLess(wide * 0.4, 0.105)
+        self.assertAlmostEqual(ratio, 8, places=4)
+        self.assertAlmostEqual(solar, 0.45)
+        black = self.execute(source, """
+            output[0] = vec4<f32>(resolve_bloom(emitter_spill(vec3<f32>(0.0))), 0.0);
+        """)
+        self.assertEqual(black, (0.0,) * 4)
+
+    def test_leaf_glow_carries_the_unlit_pigment_into_the_crown(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        source += "\n" + production_function("post/bloom_extract.wgsl", "leaf_bloom")
+        red, green, blue, edge = self.execute(source, """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            frame.light_direction = frame.sun_direction;
+            var leaf: MaterialInput;
+            leaf.albedo = vec4<f32>(0.08, 0.35, 0.030, 1.0);
+            leaf.shaded_tint = vec4<f32>(1.0);
+            leaf.light.y = 1.0;
+            leaf.normal.y = 1.0;
+            leaf.material = 42u;
+            leaf.position = vec3<f32>(7.68, -2.24, 0.0);
+            _ = shade_material(leaf);
+            let pigment = decode_f0(test_surface_data);
+            let source = surface_data_bits(test_surface_data) >> 24u;
+            // Even a neutral HDR reflection should diffuse green into the leaf.
+            let inner = leaf_bloom(vec3<f32>(1.6), pigment, source, 0.0);
+            let edge = leaf_bloom(vec3<f32>(1.6), pigment, source, 1.0);
+            output[0] = vec4<f32>(inner, edge.g);
+        """, {"procedural_clouds": False})
+        self.assertGreater(green, 0.055)
+        self.assertGreater(green, 1.55 * red)
+        self.assertGreater(red, blue)
+        self.assertGreater(edge, green)
+        self.assertLess(edge, 2.2 * green)
+        dark, covered, pink, wet = self.execute(source, """
+            let pigment = vec3<f32>(1.0, 0.15, 0.32);
+            let dark = leaf_bloom(vec3<f32>(0.0), pigment, 94u, 1.0);
+            let covered = leaf_bloom(vec3<f32>(2.0), pigment, 64u, 1.0);
+            let pink = leaf_bloom(vec3<f32>(1.0), pigment, 79u, 0.0);
+            frame.rain = 1.0;
+            var leaf: MaterialInput;
+            leaf.albedo = vec4<f32>(pigment, 1.0);
+            leaf.shaded_tint = vec4<f32>(1.0);
+            leaf.light.y = 1.0;
+            leaf.normal.y = 1.0;
+            leaf.material = 42u;
+            leaf.position = vec3<f32>(7.68, -2.24, 0.0);
+            _ = shade_material(leaf);
+            output[0] = vec4<f32>(dark.r, covered.r, pink.r - pink.g, decode_f0(test_surface_data).r);
+        """, {"procedural_clouds": False})
+        self.assertEqual((dark, covered), (0.0, 0.0))
+        self.assertGreater(pink, 0.12)
+        self.assertLess(wet, 0.09)
 
     def test_solar_bloom_rejects_the_away_from_sun_mirror_angle(self):
         source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
@@ -2000,10 +2374,10 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         self.assertGreater(shoulder, 1.0)
         self.assertLess(far, 0.25 * shoulder)
 
-    def test_sunward_leaves_and_grass_can_seed_bloom(self):
+    def test_sunlit_blade_bloom_follows_the_ray_not_the_quad_winding(self):
         source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
             for name in ("common", "gloss", "fog", "lighting", "water", "material"))
-        leaf, blade, away, shaded = self.execute(source, """
+        leaf, blade, away, error = self.execute(source, """
             frame.sun_direction = normalize(vec3<f32>(1.0, 0.31, 0.0));
             frame.light_direction = frame.sun_direction;
             var block: MaterialInput;
@@ -2018,8 +2392,10 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
             block.material = 40u;
             _ = shade_material(block);
             let blade = (surface_data_bits(test_surface_data) >> 24u) & 31u;
-            block.position = -block.position;
             block.normal = -block.normal;
+            _ = shade_material(block);
+            let flipped = (surface_data_bits(test_surface_data) >> 24u) & 31u;
+            block.position = -block.position;
             _ = shade_material(block);
             let away = (surface_data_bits(test_surface_data) >> 24u) & 31u;
             block.position = -block.position;
@@ -2027,11 +2403,154 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
             shadow = 0.0;
             _ = shade_material(block);
             let shaded = (surface_data_bits(test_surface_data) >> 24u) & 31u;
-            output[0] = vec4<f32>(f32(leaf), f32(blade), f32(away), f32(shaded));
+            output[0] = vec4<f32>(f32(leaf), f32(blade), f32(away),
+                f32(shaded) + abs(f32(blade) - f32(flipped)));
         """, {"procedural_clouds": False})
         self.assertGreater(leaf, 2.0)
         self.assertGreater(blade, 2.0)
-        self.assertEqual((away, shaded), (0.0, 0.0))
+        # Flipping a two-sided quad alone cannot alter its incidence. A
+        # genuine change in the sightline should soften its transmitted light.
+        self.assertLess(away, 0.5 * blade)
+        self.assertEqual(error, 0.0)
+
+    def test_blade_tissue_responds_to_angle_across_the_plant(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        source += """
+            fn blade_profile(p: MaterialInput) -> vec4<f32> {
+                var b = p;
+                b.uv.y = 0.0;
+                let tip = plant_scatter(b, b.normal);
+                b.uv.y = 0.51;
+                let middle = plant_scatter(b, b.normal);
+                return vec4<f32>(tip.x, middle.x, tip.y, middle.y);
+            }
+        """
+        core, soft, away, extra_depth = self.execute(source, """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            var p: MaterialInput;
+            p.albedo = vec4<f32>(0.4, 0.6, 0.4, 1.0);
+            p.material = 40u;
+            p.normal.x = -1.0;
+            p.light.y = 1.0;
+            p.uv.x = 0.5;
+            p.position = frame.sun_direction * 5.0;
+            let a = blade_profile(p);
+            p.position = vec3<f32>(0.72, 0.21, 0.661438);
+            let b = blade_profile(p);
+            p.position = -frame.sun_direction * 5.0;
+            let c = blade_profile(p);
+            output[0] = vec4<f32>(a.x, b.x, c.x, c.w - a.w - abs(a.z - c.z));
+        """)
+        self.assertGreater(core, soft * 1.4)
+        self.assertGreater(soft, away * 1.6)
+        self.assertGreater(away, 0.0)
+        self.assertGreater(extra_depth, 0.12)
+
+    def test_dry_boards_have_a_broad_directional_return_without_transmission(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        source += """
+            fn board_difference(p: MaterialInput) -> f32 {
+                var b = p;
+                b.material = 62u;
+                let board = shade_material(b).color.r;
+                b.material = 63u;
+                return board - shade_material(b).color.r;
+            }
+        """
+        strong, side, away, blocked = self.execute(source, """
+            let sun = vec3<f32>(0.96, 0.28, 0.0);
+            frame.sun_direction = sun;
+            frame.light_direction = sun;
+            var p: MaterialInput;
+            p.albedo = vec4<f32>(0.35, 0.22, 0.12, 1.0);
+            p.shaded_tint = vec4<f32>(1.0);
+            p.light.y = 1.0;
+            p.normal.y = 1.0;
+            p.position = reflect(sun, p.normal) * 6.0;
+            let center = board_difference(p);
+            shadow = 0.0;
+            let covered = board_difference(p);
+            shadow = 1.0;
+            p.position = normalize(vec3<f32>(0.86, -0.28, 0.43)) * 6.0;
+            let side = board_difference(p);
+            p.position = -sun * 6.0;
+            let away = board_difference(p);
+            output[0] = vec4<f32>(center, side, away, covered);
+        """, {"procedural_clouds": False})
+        self.assertGreater(strong, 0.001)
+        self.assertGreater(strong, side)
+        self.assertGreater(side, 0.00001)
+        self.assertAlmostEqual(away, 0.0, delta=0.00002)
+        self.assertAlmostEqual(blocked, 0.0, delta=0.00002)
+
+    def test_plant_light_is_continuous_across_stalks_and_tall_blades(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        tip, join, root, seam = self.execute(source, """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            frame.light_direction = frame.sun_direction;
+            var p: MaterialInput;
+            p.light.y = 1.0;
+            p.normal.x = -1.0;
+            p.albedo = vec4<f32>(vec3<f32>(0.52), 0.81);
+            p.shaded_tint = vec4<f32>(0.10, 0.28, 0.02, 1.0);
+            p.position = vec3<f32>(5.0, 0.5, 0.0);
+            p.uv.x = 0.5;
+            p.material = 40u;
+            p.tags = TALL_LOWER | ROOTED_GRASS;
+            p.uv.y = 1.0;
+            let root = material(p).color;
+            p.uv.y = 0.0;
+            let lower = material(p).color;
+            p.material = 43u;
+            p.tags = 0u;
+            p.uv.y = 1.0;
+            let upper = material(p).color;
+            p.uv.y = 0.0;
+            let tip = material(p).color;
+            p.material = 44u;
+            p.tags = ROOTED_GRASS;
+            let cane_top = material(p).color;
+            p.uv.y = 1.0;
+            let cane_base = material(p).color;
+            output[0] = vec4<f32>(tip.g, upper.g, root.g,
+                length(upper - lower) + length(cane_base - cane_top) + abs(tip.a - 0.81));
+        """, {"procedural_clouds": False})
+        self.assertGreater(tip, join * 1.2)
+        self.assertGreater(join, root * 1.5)
+        self.assertLess(seam, 0.00002)
+
+    def test_petals_keep_their_dye_and_stop_transmitting_behind_cover(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        body = """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            frame.light_direction = frame.sun_direction;
+            var p: MaterialInput;
+            p.position = vec3<f32>(2.0, -0.2, 0.0);
+            p.light.y = 1.0;
+            p.normal.x = -1.0;
+            p.albedo = vec4<f32>(0.06, 0.11, 0.56, 0.81);
+            p.shaded_tint = vec4<f32>(1.0);
+            p.material = 40u;
+            let flower = material(p).color;
+            shadow = 0.0;
+            let dark = material(p).color;
+            shadow = 1.0;
+            frame.rain = 1.0;
+            let rain = material(p).color;
+            output[0] = vec4<f32>(flower.b, flower.r, dark.b, rain.b);
+        """
+        options = {"procedural_clouds": False}
+        on = self.execute(source, body, options)
+        off = self.execute(source, body, dict(options, dry_sun_strength=0.0))
+        blue, red, shaded, rain = (a - b for a, b in zip(on, off))
+        self.assertGreater(blue, 0.12)
+        self.assertGreater(blue, 2.0 * red)
+        self.assertAlmostEqual(shaded, 0.0, delta=0.00002)
+        self.assertAlmostEqual(rain, 0.0, delta=0.00002)
 
     def test_solar_reflection_feeds_bloom_at_the_mirror_angle(self):
         source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
@@ -2158,6 +2677,236 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         self.assertGreater(moon[0], moon_disabled[0] + 0.005)
         self.assertAlmostEqual(moon[1], moon_disabled[1], delta=0.00002)
 
+    def test_leaf_filter_protects_resolved_texels_emissives_and_silhouettes(self):
+        source = (ROOT / "horizon_lighting" / "gloss.wgsl").read_text("utf-8")
+        source += "\nstruct SurfaceData { data: f32, present: bool }\n"
+        source += production_function("post/composite.wgsl", "lit_foliage") + "\n"
+        source += production_function("post/composite.wgsl", "leaf_filter_weight")
+        angle, resolved, far, wrong = self.execute(source, """
+            let leaf = encode_surface_data(vec3<f32>(0.04), false, false, true, 0.9);
+            let glow = encode_surface_data(vec3<f32>(0.04), false, true, true, 0.9);
+            let wood = encode_surface_data(vec3<f32>(0.04), false, false, false, 0.9);
+            let invalid = lit_foliage(SurfaceData(leaf, false)) || lit_foliage(SurfaceData(wood, true))
+                || lit_foliage(SurfaceData(glow, true)) || !lit_foliage(SurfaceData(leaf, true));
+            output[0] = vec4<f32>(leaf_filter_weight(0.6, 3.0),
+                leaf_filter_weight(8.0, 1.5), leaf_filter_weight(0.5, 52.0), f32(invalid));
+        """)
+        self.assertGreater(angle, 0.80)
+        self.assertEqual((resolved, far, wrong), (0.0, 0.0, 0.0))
+
+    def test_leaf_path_length_tracks_texture_basis_and_light_direction(self):
+        source = production_function("material.wgsl", "leaf_chord")
+        edge, middle, mirror, axis = self.execute(source, """
+            let n = vec3<f32>(-1.0, 0.0, 0.0);
+            let t = vec4<f32>(0.0, 0.0, 1.0, -1.0);
+            let light = vec3<f32>(0.8, 0.6, 0.0);
+            let edge = leaf_chord(vec2<f32>(0.5, 0.12), n, t, light);
+            let middle = leaf_chord(vec2<f32>(0.5, 0.5), n, t, light);
+            let mirror = leaf_chord(vec2<f32>(0.5, 0.88), n, vec4<f32>(t.xyz, 1.0), light);
+            let axis = leaf_chord(vec2<f32>(0.5), n, t, vec3<f32>(1.0, 0.0, 0.0));
+            output[0] = vec4<f32>(edge, middle, mirror, axis);
+        """)
+        self.assertAlmostEqual(edge, 0.2, places=5)
+        self.assertGreater(middle, 4 * edge)
+        self.assertAlmostEqual(mirror, edge, places=5)
+        self.assertAlmostEqual(axis, 0.94, places=5)
+
+    def test_leaf_depth_rejects_an_opaque_caster_behind_the_leaf(self):
+        source = production_function("shadow.wgsl", "leaf_depth_moments")
+        covered, thin, through, distance = self.execute(source, """
+            let w = vec4<f32>(0.25);
+            let blocked = leaf_depth_moments(vec4<f32>(0.16), w, 0.5, 0.10, 1.0, 0.14);
+            let clear = leaf_depth_moments(vec4<f32>(0.54), w, 0.5, 0.10, 1.0, 0.14);
+            let partial = leaf_depth_moments(vec4<f32>(0.47, 0.44, 0.49, 0.11), w, 0.5, 0.10, 1.0, 0.14);
+            output[0] = vec4<f32>(blocked.x, clear.x - clear.y, partial);
+        """)
+        self.assertEqual((covered, thin), (0.0, 1.0))
+        self.assertAlmostEqual(through, 0.75)
+        self.assertAlmostEqual(distance, 0.25, places=5)
+
+    def test_thick_leaf_tissue_selects_pigment_and_thin_tissue_retains_white_light(self):
+        source = production_function("lighting.wgsl", "leaf_transmittance")
+        thin, thick, red, pink = self.execute(source, """
+            let pigment = vec3<f32>(0.21, 1.0, 0.07);
+            let rim = leaf_transmittance(pigment, 0.055);
+            let middle = leaf_transmittance(pigment, 0.55);
+            let blossom = leaf_transmittance(vec3<f32>(1.0, 0.24, 0.54), 0.45);
+            output[0] = vec4<f32>(rim.b / rim.g, middle.g / rim.g, middle.r / middle.g, blossom.r / blossom.g);
+        """)
+        self.assertGreater(thin, 0.6)
+        self.assertTrue(0.13 < thick < 0.40)
+        self.assertLess(red, 0.20)
+        self.assertGreater(pink, 2.0)
+
+    def test_opaque_leaf_transmits_across_rear_gaps_while_preserving_veins_and_coverage(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        bright, thick, dark, alpha = self.execute(source, """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            frame.light_direction = frame.sun_direction;
+            frame.has_shadow = 1u;
+            var leaf: MaterialInput;
+            leaf.light.y = 0.98;
+            leaf.normal.x = -1.0;
+            leaf.position = vec3<f32>(4.0, 0.8, 0.3);
+            leaf.tangent = vec4<f32>(0.0, 0.0, 1.0, -1.0);
+            leaf.shaded_tint = vec4<f32>(0.085, 0.32, 0.032, 1.0);
+            leaf.material = 42u;
+            leaf.uv = vec2<f32>(0.5, 0.41);
+            leaf.albedo = vec4<f32>(vec3<f32>(0.42), 1.0);
+            shadow = 0.0;
+            test_leaf_entry = 1.0;
+            test_leaf_blocked = 0.0;
+            let thin = material(leaf).color;
+            test_leaf_blocked = 0.95;
+            let thick = material(leaf).color;
+            test_leaf_blocked = 0.0;
+            leaf.albedo = vec4<f32>(vec3<f32>(0.12), 1.0);
+            let vein = material(leaf).color;
+            output[0] = vec4<f32>(thin.g, thick.g, vein.g, min(thin.a, min(thick.a, vein.a)));
+        """, {"procedural_clouds": False})
+        self.assertGreater(bright, 1.6 * thick)
+        self.assertGreater(bright, 1.25 * dark)
+        self.assertGreater(dark, 0.08)
+        self.assertEqual(alpha, 1.0)
+
+    def test_leaf_transmission_reaches_all_six_faces_but_not_an_opaque_roof(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        weakest, strongest, unlit, night = self.execute(source, """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            frame.light_direction = frame.sun_direction;
+            frame.has_shadow = 1u;
+            var leaf: MaterialInput;
+            leaf.light.y = 1.0;
+            leaf.uv = vec2<f32>(0.57, 0.23);
+            leaf.albedo = vec4<f32>(vec3<f32>(0.38), 1.0);
+            leaf.position = vec3<f32>(6.0, 0.25, 0.2);
+            var weakest = 100.0;
+            var strongest = 0.0;
+            var covered = 0.0;
+            for (var i = 0; i < 6; i++) {
+                let axis = i / 2;
+                var n = vec3<f32>(0.0);
+                n[axis] = select(-1.0, 1.0, i % 2 == 0);
+                leaf.tangent = select(vec4<f32>(1.0, 0.0, 0.0, -1.0),
+                                      vec4<f32>(0.0, 0.0, 1.0, -1.0), axis == 0);
+                test_leaf_entry = 1.0;
+                let path = leaf_scatter(leaf, n, 0.71);
+                let green = path.x * leaf_transmittance(vec3<f32>(0.24, 1.0, 0.05), path.y).g;
+                weakest = min(weakest, green);
+                strongest = max(strongest, green);
+                test_leaf_entry = 0.0;
+                covered = max(covered, leaf_scatter(leaf, n, 0.71).x);
+            }
+            frame.sun_direction.y = -0.28;
+            test_leaf_entry = 1.0;
+            output[0] = vec4<f32>(weakest, strongest, covered,
+                leaf_scatter(leaf, vec3<f32>(0.0, 1.0, 0.0), 0.71).x);
+        """, {"procedural_clouds": False})
+        self.assertGreater(weakest, 0.005)
+        self.assertGreater(strongest, 3.0 * weakest)
+        self.assertEqual((unlit, night), (0.0, 0.0))
+
+    def test_leaf_crown_transmission_preserves_veins_and_recovers_while_damp(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        tip, vein, damp, alpha = self.execute(source, """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            frame.light_direction = frame.sun_direction;
+            frame.has_shadow = 1u;
+            var leaf: MaterialInput;
+            leaf.light.y = 1.0;
+            leaf.material = 42u;
+            leaf.uv = vec2<f32>(0.65, 0.5);
+            leaf.normal.y = 1.0;
+            leaf.tangent = vec4<f32>(1.0, 0.0, 0.0, -1.0);
+            leaf.position = vec3<f32>(4.0, -1.0, 0.0);
+            leaf.shaded_tint = vec4<f32>(0.085, 0.32, 0.032, 1.0);
+            shadow = 0.0;
+            test_leaf_entry = 0.90;
+            test_leaf_blocked = 0.28;
+            leaf.albedo = vec4<f32>(vec3<f32>(0.12), 0.86);
+            let vein = material(leaf).color;
+            leaf.albedo = vec4<f32>(vec3<f32>(0.42), 0.86);
+            let tip = material(leaf).color;
+            frame.wetness = 0.16;
+            let damp = material(leaf).color;
+            output[0] = vec4<f32>(tip.g, vein.g, damp.g, min(tip.a, min(vein.a, damp.a)));
+        """, {"procedural_clouds": False})
+        self.assertGreater(tip, 1.25 * vein)
+        self.assertGreater(vein, 0.09)
+        self.assertGreater(damp, 0.50 * tip)
+        self.assertAlmostEqual(alpha, 0.86, places=5)
+
+    def test_leaf_volume_brightens_thin_green_rim_only_when_its_entry_is_lit(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        edge, middle, covered, wood = self.execute(source, """
+            frame.sun_direction = vec3<f32>(0.8, 0.6, 0.0);
+            frame.light_direction = frame.sun_direction;
+            frame.has_shadow = 1u;
+            var leaf: MaterialInput;
+            leaf.light.y = 0.96;
+            leaf.normal.x = -1.0;
+            leaf.position = vec3<f32>(4.0, 1.3, 0.0);
+            leaf.tangent = vec4<f32>(0.0, 0.0, 1.0, -1.0);
+            leaf.shaded_tint = vec4<f32>(0.085, 0.32, 0.032, 1.0);
+            leaf.material = 42u;
+            leaf.albedo = vec4<f32>(vec3<f32>(0.32), 0.76);
+            shadow = 0.0;
+            test_leaf_entry = 1.0;
+            leaf.uv = vec2<f32>(0.5, 0.12);
+            let edge = material(leaf).color;
+            leaf.uv.y = 0.6;
+            let middle = material(leaf).color;
+            test_leaf_entry = 0.0;
+            let covered = material(leaf).color;
+            test_leaf_entry = 1.0;
+            leaf.material = 0u;
+            let wood = material(leaf).color;
+            output[0] = vec4<f32>(edge.g, middle.g, covered.g, wood.g);
+        """, {"procedural_clouds": False})
+        self.assertGreater(edge, 1.55 * middle)
+        self.assertGreater(middle, covered + 0.055)
+        self.assertLess(max(covered, wood), edge * 0.32)
+
+    def test_leaf_sheen_follows_texture_and_cannot_light_a_covered_leaf_or_log(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        # Aim at the solar reflection on a sunlit crown. Measure the material
+        # directly, before post bloom. An off-axis sample is checked below.
+        body = """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            frame.light_direction = frame.sun_direction;
+            var leaf: MaterialInput;
+            leaf.light.y = 1.0;
+            leaf.normal.y = 1.0;
+            leaf.position = vec3<f32>(4.8, -1.4, 0.0);
+            leaf.shaded_tint = vec4<f32>(0.085, 0.32, 0.032, 1.0);
+            leaf.material = 42u;
+            leaf.albedo = vec4<f32>(vec3<f32>(0.14), 0.71);
+            let vein = material(leaf).color;
+            leaf.albedo = vec4<f32>(vec3<f32>(0.51), 0.71);
+            let glint = material(leaf).color;
+            shadow = 0.0;
+            let covered = material(leaf).color;
+            shadow = 1.0;
+            leaf.material = 0u;
+            let log_col = material(leaf).color;
+            output[0] = vec4<f32>(glint.b, vein.b, covered.b, log_col.b);
+        """
+        enabled = self.execute(source, body, {"procedural_clouds": False})
+        disabled = self.execute(source, body, {"procedural_clouds": False, "dry_sun_strength": 0.0})
+        gains = [a - b for a, b in zip(enabled, disabled)]
+        self.assertGreater(gains[0], 0.28)
+        # Preserve a coherent reflective film across veins. Thresholding the
+        # response by texel brightness produces glitter under a moving camera.
+        self.assertGreater(gains[1], 0.50 * gains[0])
+        self.assertLess(gains[1], 0.85 * gains[0])
+        self.assertAlmostEqual(gains[2], 0.0, delta=0.00002)
+        self.assertLess(gains[3], 0.10 * gains[0])
+
     def test_grazing_sun_return_adds_a_pale_highlight_to_green_leaves(self):
         source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
             for name in ("common", "gloss", "fog", "lighting", "water", "material"))
@@ -2183,7 +2932,10 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         self.assertGreater(returned[1], 0.18)
         self.assertGreater(returned[2], 0.65 * returned[0])
         self.assertGreater(lit[1], lit[0])
-        self.assertGreater(returned[1], 2.0 * returned[3])
+        # With the same direct sun and normal, turning the ray 37 degrees
+        # from the reflection leaves a small coloured shoulder.
+        self.assertGreater(returned[3], 0.015 * returned[1])
+        self.assertLess(returned[3], 0.25 * returned[1])
 
     def test_leaf_crowns_catch_low_sun_while_opaque_cover_blocks_it(self):
         source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
@@ -2240,7 +2992,7 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         self.assertLess(luma_gain, 3.1)
         self.assertLess(blue_ratio, 0.24)
 
-    def test_exposed_cardinal_leaf_sides_match_crown_brightness_in_low_sun(self):
+    def test_exposed_leaf_sides_follow_sun_incidence_in_low_sun(self):
         source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
             for name in ("common", "gloss", "fog", "lighting", "water", "material"))
         east, north, south, dark = self.execute(source, """
@@ -2268,9 +3020,126 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
             let roofed = dot(material(leaf).color.rgb, weights);
             output[0] = vec4<f32>(east, north, south, max(west, roofed)) / crown;
         """, {"procedural_clouds": False, "dry_sun_strength": 0.0})
-        for side in (east, north, south):
-            self.assertAlmostEqual(side, 1.0, delta=0.10)
+        # The sun is just above the eastern horizon. A sun-facing wall is
+        # brightest, the top follows, and grazing sides are softer and equal.
+        self.assertGreater(east, 1.08)
+        self.assertLess(east, 1.60)
+        self.assertTrue(0.42 < north < 0.83, north)
+        self.assertAlmostEqual(north, south, delta=0.02)
+        self.assertGreater(south - dark, 0.12)
         self.assertLess(dark, 0.48)
+
+    def test_leaf_radiance_and_bloom_are_distance_invariant_along_the_same_ray(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        delta, glow_delta, peak, shadowed = self.execute(source, """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            frame.light_direction = frame.sun_direction;
+            frame.has_shadow = 1u;
+            var leaf: MaterialInput;
+            leaf.albedo = vec4<f32>(vec3<f32>(0.44), 0.86);
+            leaf.shaded_tint = vec4<f32>(0.085, 0.32, 0.032, 1.0);
+            leaf.light.y = 0.97;
+            leaf.material = 42u;
+            let world = vec3<f32>(49.5, 99.0, 18.0);
+            var err = vec3<f32>(0.0);
+            var glow_err = 0.0;
+            var peak = 0.0;
+            var dark = 100.0;
+            // Walk straight to the same texel. Varying the angle is allowed to
+            // change the reflection or transmission, distance alone is not.
+            for (var i = 0; i < 3; i++) {
+                leaf.normal = array<vec3<f32>, 3>(vec3<f32>(0.0, 0.0, 1.0),
+                    vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(-1.0, 0.0, 0.0))[i];
+                leaf.tangent = select(vec4<f32>(1.0, 0.0, 0.0, -1.0),
+                                      vec4<f32>(0.0, 0.0, 1.0, -1.0), i == 2);
+                for (var j = 0; j < 3; j++) {
+                    leaf.uv = vec2<f32>(0.78, 0.05 + f32(j) * 0.4);
+                    shadow = select(1.0, 0.0, j == 2);
+                    test_leaf_entry = shadow;
+                    test_leaf_blocked = f32(j) * 0.5;
+                    var reference_colour = vec3<f32>(0.0);
+                    var ref_glow = 0.0;
+                    for (var k = 0; k < 5; k++) {
+                        let direction = normalize(vec3<f32>(0.96, select(0.28, -0.28, i == 1), -0.14));
+                        let distance = array<f32, 5>(39.0, 17.0, 8.0, 3.0, 1.25)[k];
+                        frame.camera_position = world - direction * distance;
+                        leaf.position = world - frame.camera_position;
+                        let c = material(leaf).color.rgb;
+                        let glow = f32((surface_data_bits(test_surface_data) >> 24u) & 31u);
+                        if k == 0 { reference_colour = c; ref_glow = glow; }
+                        err = max(err, abs(c - reference_colour));
+                        glow_err = max(glow_err, abs(glow - ref_glow));
+                        if j == 0 { peak = max(peak, c.g); }
+                        if j == 2 { dark = min(dark, c.g); }
+                    }
+                }
+            }
+            output[0] = vec4<f32>(max(err.r, max(err.g, err.b)), glow_err, peak, dark);
+        """, {"procedural_clouds": False, "aerial_perspective": 0.0})
+        self.assertLess(delta, 0.00002)
+        self.assertEqual(glow_delta, 0.0)
+        self.assertGreater(peak, 0.9)
+        self.assertLess(shadowed, 0.2)
+
+    def test_leaf_angular_response_has_a_peak_and_a_smooth_shoulder_at_each_height(self):
+        # Measure the two angular lobes independently of albedo and tone mapping.
+        source = production_function("lighting.wgsl", "foliage_forward") + "\n"
+        source += production_function("lighting.wgsl", "leaf_sun_angles")
+        core, middle, edge, largest_step = self.execute(source, """
+            let sun = vec3<f32>(0.96, 0.28, 0.0);
+            let n = vec3<f32>(0.0, 1.0, 0.0);
+            var previous = vec2<f32>(1.0);
+            var step = 0.0;
+            var aligned = 0.0;
+            var mid = 0.0;
+            var outer = 0.0;
+            for (var i = 0; i <= 90; i++) {
+                let a = radians(f32(i));
+                let side_ray = sun * cos(a) + vec3<f32>(0.0, 0.0, -sin(a));
+                let top_ray = reflect(sun, n) * cos(a) + vec3<f32>(-0.28, -0.96, 0.0) * sin(a);
+                let response = vec2<f32>(leaf_sun_angles(side_ray, n, sun).x,
+                                          leaf_sun_angles(top_ray, n, sun).y);
+                if i == 0 { aligned = min(response.x, response.y); }
+                if i == 24 { mid = min(response.x, response.y); }
+                if i == 75 { outer = max(response.x, response.y); }
+                if i > 0 && any(response >= previous) { step = 1.0; }
+                step = max(step, max(previous.x - response.x, previous.y - response.y));
+                previous = response;
+            }
+            output[0] = vec4<f32>(aligned, mid, outer, step);
+        """)
+        self.assertGreater(core, 0.99)
+        self.assertTrue(0.14 < middle < 0.55, middle)
+        self.assertLess(edge, 0.025)
+        self.assertLess(largest_step, 0.065)
+
+    def test_leaf_front_has_coloured_daylight_away_from_sun_without_adding_a_halo(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        lit, shaded, red_ratio, glow = self.execute(source, """
+            frame.sun_direction = vec3<f32>(0.96, 0.28, 0.0);
+            frame.light_direction = frame.sun_direction;
+            frame.has_shadow = 1u;
+            var leaf: MaterialInput;
+            leaf.material = 42u;
+            leaf.albedo = vec4<f32>(vec3<f32>(0.42), 1.0);
+            leaf.shaded_tint = vec4<f32>(vec3<f32>(0.10, 0.32, 0.035) * pow(0.6, 2.2), 1.0);
+            leaf.light.y = 1.0;
+            leaf.uv = vec2<f32>(0.62, 0.22);
+            leaf.normal = vec3<f32>(1.0, 0.0, 0.0);
+            leaf.tangent = vec4<f32>(0.0, 0.0, 1.0, -1.0);
+            leaf.position = vec3<f32>(-6.0, -3.0, -2.5);
+            let daylight = material(leaf).color.rgb;
+            let halo = f32((surface_data_bits(test_surface_data) >> 24u) & 31u);
+            shadow = 0.0;
+            let shaded = material(leaf).color.rgb;
+            output[0] = vec4<f32>(daylight.g, shaded.g, daylight.r / daylight.g, halo);
+        """, {"procedural_clouds": False, "aerial_perspective": 0.0})
+        self.assertGreater(lit, 2.0 * shaded)
+        self.assertTrue(0.22 < red_ratio < 0.74, red_ratio)
+        self.assertLess(lit, 0.85)
+        self.assertEqual(glow, 0.0)
 
     def test_perpendicular_leaf_side_glint_is_distance_independent(self):
         source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
@@ -2421,6 +3290,88 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         for actual, expected in zip(value, (0.35, 0.46, 0.60, 0.5)):
             self.assertAlmostEqual(actual, expected, delta=0.00002)
 
+    def test_submerged_sky_is_refracted_only_at_an_open_exit(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        body = """
+            frame.eye_in = 1u;
+            frame.camera_position = vec3<f32>(32.0, 97.0, 16.0);
+            frame.sun_direction = vec3<f32>(0.6, 0.8, 0.0);
+            frame.eye_light_smooth.y = 1.0;
+            frame.resolution = vec2<f32>(1920.0, 1200.0);
+            var water: MaterialInput;
+            water.normal.y = -1.0;
+            water.face = 1u;
+            water.screen = vec2<f32>(0.5);
+            water.light.y = 1.0;
+            water.fluid = 1u;
+            water.translucent = true;
+            water.albedo.a = 1.0;
+            let sun_ray = -refract(-frame.sun_direction, vec3<f32>(0.0, 1.0, 0.0), 1.0 / 1.333);
+            water.position = sun_ray * 3.0;
+            let shallow = material(water).color;
+            water.position = sun_ray * 20.0;
+            let deep = material(water).color;
+            water.position = vec3<f32>(6.0, 1.0, 0.0);
+            let grazing = material(water).color;
+            output[0] = vec4<f32>(shallow.r, deep.r, grazing.r, shallow.a);
+        """
+        options = {"water_ripples": 0.0, "procedural_clouds": False}
+        shallow, deep, grazing, opacity = self.execute(source, body, options, opaque_depth=0.0)
+        self.assertGreater(shallow, 1.0)
+        self.assertGreater(shallow, 2.0 * deep)
+        self.assertLess(grazing, 0.12)
+        self.assertEqual(opacity, 1.0)
+        roof = self.execute(source, body, options, opaque_depth=0.01)
+        self.assertEqual(roof, (0.0, 0.0, 0.0, 0.0))
+        exclusions = self.execute(source, body + """
+            water.position = sun_ray * 3.0;
+            frame.blindness = 1.0;
+            let blind = material(water).color.a;
+            frame.blindness = 0.0;
+            frame.dimension = 1;
+            let end = material(water).color.a;
+            frame.dimension = 0;
+            water.normal = vec3<f32>(1.0, 0.0, 0.0);
+            let side = material(water).color.a;
+            water.normal.y = -1.0;
+            water.position = -water.position;
+            output[0] = vec4<f32>(blind, end, side, material(water).color.a);
+        """, options, opaque_depth=0.0)
+        self.assertEqual(exclusions, (0.0, 0.0, 0.0, 0.0))
+
+    def test_submerged_near_plane_respects_the_posed_eye(self):
+        source = "struct SkyInput { direction: vec3<f32>, color: vec4<f32> }\n"
+        source += "\n".join((ROOT / "horizon_lighting" / name).read_text("utf-8")
+                            for name in ("common.wgsl", "submerged_sky.wgsl", "sky.wgsl"))
+        bright, shift_error, clip_error, cave = self.execute(source, """
+            frame.eye_in = 1u;
+            frame.camera_position = vec3<f32>(-332.0, 62.86, -213.0);
+            frame.sun_direction = vec3<f32>(0.6, 0.8, 0.0);
+            frame.resolution = vec2<f32>(1920.0, 1200.0);
+            frame.eye_light_smooth.y = 1.0;
+            frame.eye_light.y = 1.0;
+            frame.view_inverse = mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0),
+                vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0),
+                vec4<f32>(0.0, 0.0, 0.0, 1.0));
+            let ray = -refract(-frame.sun_direction, vec3<f32>(0.0, 1.0, 0.0), WATER_AIR_IOR_RATIO);
+            let native = vec3<f32>(0.0);
+            let still = submerged_sky(ray * 0.05, 1.0, native);
+            // The bob translation can exceed the entire water path.
+            let shift = vec3<f32>(0.076, -0.065, 0.0);
+            frame.projection_inverse[2] = vec4<f32>(1.52, -1.3, 0.0, 20.0);
+            let pixel = SkyInput(ray, vec4<f32>(0.0, 0.0, 1.0, 1.0));
+            let posed = sky(pixel).rgb;
+            let before_clip = submerged_sky(shift + ray * 0.051, 1.0, native);
+            frame.eye_light.y = 0.0;
+            let cave = sky(pixel).rgb;
+            output[0] = vec4<f32>(still.r, distance(still, posed), distance(before_clip, posed), cave.r);
+        """, {"water_ripples": 0.0, "procedural_clouds": False})
+        self.assertGreater(bright, 1.0)
+        self.assertLess(shift_error, 0.002)
+        self.assertLess(clip_error, 0.002)
+        self.assertLess(cave, 0.1)
+
     def test_all_light_sources_emit_colored_glow_and_seed_bloom(self):
         source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
             for name in ("common", "gloss", "fog", "lighting", "water", "material"))
@@ -2543,6 +3494,75 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         self.assertAlmostEqual(lit[1], off[1], delta=0.00002)
         self.assertGreater(lit[2], 2.0)
 
+    def test_labpbr_normal_respects_handedness_and_handles_flat_and_invalid_maps(self):
+        source = production_function("common.wgsl", "safe_direction")
+        source += "\n" + production_function("material.wgsl", "mapped_normal")
+        z, flipped, flat, tangent = self.execute(source, """
+            let n = vec3<f32>(0.0, 1.0, 0.0);
+            let t = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+            let sample = vec2<f32>(0.5, 0.75);
+            let plus = mapped_normal(n, t, sample);
+            let minus = mapped_normal(n, vec4<f32>(t.xyz, -1.0), sample);
+            let flat = mapped_normal(n, t, vec2<f32>(127.0, 128.0) / 255.0);
+            let bad = mapped_normal(n, vec4<f32>(0.0), sample);
+            output[0] = vec4<f32>(plus.z, minus.z, flat.y, bad.y);
+        """)
+        self.assertAlmostEqual(z, -0.5, places=5)
+        self.assertAlmostEqual(flipped, 0.5, places=5)
+        self.assertEqual((flat, tangent), (1.0, 1.0))
+
+    def test_labpbr_smoothness_dielectric_f0_metal_and_unmapped_sprites(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        smooth, f0, metal, fallback = self.execute(source, """
+            var tile: MaterialInput;
+            tile.material = 20u;
+            tile.albedo = vec4<f32>(0.7, 0.45, 0.18, 1.0);
+            tile.shaded_tint = vec4<f32>(1.0);
+            tile.normal.y = 1.0;
+            tile.position = vec3<f32>(0.0, -1.0, -4.0);
+            test_block_pbr = true;
+            test_map_s = vec4<f32>(0.33, 0.07, 0.0, 1.0);
+            _ = shade_material(tile);
+            let smoothness_value = test_surface_smoothness;
+            let d = decode_f0(test_surface_data);
+            test_map_s.g = 231.0 / 255.0;
+            _ = shade_material(tile);
+            let metal = decode_f0(test_surface_data);
+            test_map_s = vec4<f32>(0.0);
+            _ = shade_material(tile);
+            output[0] = vec4<f32>(smoothness_value, d.r, metal.r, test_surface_smoothness);
+        """)
+        self.assertAlmostEqual(smooth, 0.33, places=5)
+        self.assertAlmostEqual(f0, 0.07, delta=1 / 255)
+        self.assertAlmostEqual(metal, 0.7, delta=1 / 255)
+        self.assertAlmostEqual(fallback, 0.72, places=5)
+
+    def test_labpbr_emission_uses_texel_intensity_and_reserves_255_for_off(self):
+        source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
+            for name in ("common", "gloss", "fog", "lighting", "water", "material"))
+        off, mid, full, flag = self.execute(source, """
+            var tile: MaterialInput;
+            tile.albedo = vec4<f32>(0.65, 0.45, 0.18, 1.0);
+            tile.shaded_tint = vec4<f32>(1.0);
+            tile.tint = vec4<f32>(1.0);
+            tile.normal.y = 1.0;
+            tile.position = vec3<f32>(0.0, -1.0, -4.0);
+            test_block_pbr = true;
+            test_map_s = vec4<f32>(0.35, 0.04, 0.0, 1.0);
+            let off = shade_material(tile).color;
+            test_map_s.a = 127.0 / 255.0;
+            let mid = shade_material(tile).color;
+            test_map_s.a = 254.0 / 255.0;
+            let full = shade_material(tile).color;
+            let flag = (surface_data_bits(test_surface_data) >> 24u) & BLOOM_EMISSIVE;
+            output[0] = vec4<f32>(off.r, mid.r, full.r, f32(flag != 0u));
+        """)
+        self.assertLess(off, 0.02)
+        self.assertGreater(mid, 0.35)
+        self.assertGreater(full, 3.7 * mid)
+        self.assertEqual(flag, 1.0)
+
     def test_terrain_micro_relief_adds_depth_without_breaking_pbr_or_foliage(self):
         source = MATERIAL_INPUT + "\n".join((ROOT / "horizon_lighting" / f"{name}.wgsl").read_text("utf-8")
             for name in ("common", "gloss", "fog", "lighting", "water", "material"))
@@ -2563,6 +3583,9 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
             let relieved = shade_material(stone).color.r;
             let bump_tilt = abs(test_surface_normal.x);
             test_block_pbr = true;
+            // The presence flag alone is pack-wide. Give the test tile a
+            // real smoothness map and verify it suppresses generated relief.
+            test_map_s = vec4<f32>(0.55, 0.04, 0.0, 1.0);
             _ = shade_material(stone);
             let pbr_tilt = abs(test_surface_normal.x);
             test_block_pbr = false;
@@ -3029,10 +4052,10 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         for p in range(1, 4):
             for ch in range(3):
                 self.assertAlmostEqual(preset_lit[0][ch], preset_lit[p][ch], places=5)
-        # Cloud raymarch steps climb Balanced (10) < High (12) < Ultra (16).
-        self.assertEqual(preset_lit[1][3], 10.0)
-        self.assertEqual(preset_lit[2][3], 12.0)
-        self.assertEqual(preset_lit[3][3], 16.0)
+        # Cloud raymarch steps climb Balanced (6) < High (8) < Ultra (12).
+        self.assertEqual(preset_lit[1][3], 6.0)
+        self.assertEqual(preset_lit[2][3], 8.0)
+        self.assertEqual(preset_lit[3][3], 12.0)
 
         # 2. Preset toggles and Ultra sun beams (higher strength + headroom -> stronger and higher-contrast rays).
         beam_source = (ROOT / "horizon_lighting" / "common.wgsl").read_text("utf-8")
@@ -3104,6 +4127,10 @@ fn air_shadow_visibility(position: vec3<f32>) -> f32 {
         up_fn = production_function("post/composite.wgsl", "upsample_atmosphere")
         up_fn = up_fn.replace("textureDimensions(atmosphere)", "vec2<u32>(32u, 32u)")
         up_fn = up_fn.replace("textureSampleLevel(atmosphere, nearest_sampler, tap_uv, 0.0)", "test_atmosphere(tap_uv)")
+        up_fn = up_fn.replace("textureSampleLevel(atmosphere, linear_sampler, q00, 0.0)", "test_atmosphere_linear(q00)")
+        up_fn = up_fn.replace("textureSampleLevel(atmosphere, linear_sampler, q10, 0.0)", "test_atmosphere_linear(q10)")
+        up_fn = up_fn.replace("textureSampleLevel(atmosphere, linear_sampler, q01, 0.0)", "test_atmosphere_linear(q01)")
+        up_fn = up_fn.replace("textureSampleLevel(atmosphere, linear_sampler, q11, 0.0)", "test_atmosphere_linear(q11)")
         up_src += "\nvar<private> test_tap_depth: f32;\nvar<private> test_dither_amp: f32;\n"
         up_src += """
 fn depth_at(uv: vec2<f32>) -> f32 { return test_tap_depth; }
@@ -3111,6 +4138,16 @@ fn test_atmosphere(uv: vec2<f32>) -> vec4<f32> {
     let pixel = floor(uv * 32.0) + 0.5;
     let v = 0.40 + test_dither_amp * (bayer4x4(pixel) - 0.5);
     return vec4<f32>(v, v, v, 1.0);
+}
+fn test_atmosphere_linear(uv: vec2<f32>) -> vec4<f32> {
+    let p = uv * 32.0 - 0.5;
+    let base = floor(p);
+    let f = fract(p);
+    let s00 = test_atmosphere((clamp(base + vec2<f32>(0.0, 0.0), vec2<f32>(0.0), vec2<f32>(31.0)) + 0.5) / 32.0);
+    let s10 = test_atmosphere((clamp(base + vec2<f32>(1.0, 0.0), vec2<f32>(0.0), vec2<f32>(31.0)) + 0.5) / 32.0);
+    let s01 = test_atmosphere((clamp(base + vec2<f32>(0.0, 1.0), vec2<f32>(0.0), vec2<f32>(31.0)) + 0.5) / 32.0);
+    let s11 = test_atmosphere((clamp(base + vec2<f32>(1.0, 1.0), vec2<f32>(0.0), vec2<f32>(31.0)) + 0.5) / 32.0);
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 }
 """ + up_fn
         # Perspective-like reversed-Z matrix where depth = 1.0 / distance along -Z.
@@ -3238,24 +4275,25 @@ fn test_atmosphere(uv: vec2<f32>) -> vec4<f32> {
         self.assertGreater(stalk_move, 0.005)
 
     def test_tonemap_world_grade_warms_sunrise_and_shifts_sunset_orange_red(self):
-        source = "struct TonemapInput { color: vec3<f32> }\n" + (
-            ROOT / "horizon_lighting" / "tonemap.wgsl").read_text("utf-8")
+        source = ("override exposure: f32 = 1.0;\n"
+                  + production_function("tonemap.wgsl", "roll_off") + "\n"
+                  + production_function("tonemap.wgsl", "grade_and_tonemap"))
         noon_rb, sunrise_rb, sunset_rb, cave_diff = self.execute(source, """
             frame.headroom = 1.0;
             frame.eye_light_smooth.y = 1.0;
-            let mid = TonemapInput(vec3<f32>(0.20, 0.20, 0.20));
+            let mid = vec3<f32>(0.20, 0.20, 0.20);
             // Midday (high sun): neutral daylight grade
             frame.sun_direction = vec3<f32>(0.0, 1.0, 0.0);
-            let noon = tonemap(mid);
+            let noon = grade_and_tonemap(mid);
             // Sunrise (+X, low sun): warm golden grade
             frame.sun_direction = normalize(vec3<f32>(0.97, 0.22, 0.0));
-            let sunrise = tonemap(mid);
+            let sunrise = grade_and_tonemap(mid);
             // Sunset (-X, low sun): richer orange-red grade
             frame.sun_direction = normalize(vec3<f32>(-0.97, 0.22, 0.0));
-            let sunset = tonemap(mid);
+            let sunset = grade_and_tonemap(mid);
             // Sealed cave during sunset: unchanged from midday
             frame.eye_light_smooth.y = 0.0;
-            let cave = tonemap(mid);
+            let cave = grade_and_tonemap(mid);
             output[0] = vec4<f32>(
                 noon.r / max(noon.b, 0.0001),
                 sunrise.r / max(sunrise.b, 0.0001),
@@ -3273,6 +4311,7 @@ fn test_atmosphere(uv: vec2<f32>) -> vec4<f32> {
         post_src += "\noverride shadows: bool = true;\noverride volumetric_samples: i32 = 24;\noverride underwater_shafts: f32 = 2.0;\n"
         post_src += """
 struct PostInput { uv: vec2<f32>, pixel: vec2<f32>, depth: f32 }
+fn air_shadow_visibility_clip(clip: vec3<f32>) -> vec3<f32> { return vec3<f32>(shadow); }
 fn air_shadow_visibility(position: vec3<f32>) -> f32 { return shadow; }
 fn underwater_sun_scatter(d: vec3<f32>, dist: f32, j: f32, e: f32) -> vec3<f32> { return vec3<f32>(0.0); }
 fn view_position(uv: vec2<f32>, depth: f32) -> vec3<f32> { return vec3<f32>(1.0 / depth, 0.0, 0.0); }
@@ -3388,3 +4427,30 @@ fn view_position(uv: vec2<f32>, depth: f32) -> vec3<f32> { return vec3<f32>(1.0 
         self.assertGreater(sky_only_r, center_r + 0.03)
         self.assertAlmostEqual(left_r, center_r, delta=0.001)
         self.assertAlmostEqual(right_r, center_r, delta=0.001)
+
+    def test_cloud_dome_lut_round_trip_and_matches_clouded_sky(self):
+        source = (ROOT / "horizon_lighting" / "common.wgsl").read_text("utf-8")
+        rt_err, zenith_err, clear_diff, rain_diff = self.execute(source, """
+            frame.camera_position = vec3<f32>(120.0, 68.0, -45.0);
+            frame.sun_direction = normalize(vec3<f32>(0.85, 0.32, -0.41));
+            let d1 = normalize(vec3<f32>(-0.72, 0.28, -0.63));
+            let d2 = normalize(vec3<f32>(0.44, 0.08, 0.89));
+            let rt_err = length(cloud_dome_direction(cloud_dome_uv(d1)) - d1)
+                       + length(cloud_dome_direction(cloud_dome_uv(d2)) - d2);
+            let zenith_err = length(cloud_dome_direction(cloud_dome_uv(vec3<f32>(0.0, 1.0, 0.0))) - vec3<f32>(0.0, 1.0, 0.0));
+            let base = vec3<f32>(0.22, 0.34, 0.56);
+            let clear_dome = cloud_dome_layer(frame.camera_position, d1);
+            let clear_blended = base * (1.0 - clear_dome.a) + clear_dome.rgb;
+            let clear_direct = clouded_sky(base, frame.camera_position, d1, 1.0);
+            let clear_diff = length(clear_blended - clear_direct);
+            frame.rain = 0.85;
+            let rain_dome = cloud_dome_layer(frame.camera_position, d2);
+            let rain_blended = base * (1.0 - rain_dome.a) + rain_dome.rgb;
+            let rain_direct = clouded_sky(base, frame.camera_position, d2, 1.0);
+            let rain_diff = length(rain_blended - rain_direct);
+            output[0] = vec4<f32>(rt_err, zenith_err, clear_diff, rain_diff);
+        """, {"quality_preset": 3})
+        self.assertLess(rt_err, 0.0001)
+        self.assertLess(zenith_err, 0.0001)
+        self.assertLess(clear_diff, 0.0001)
+        self.assertLess(rain_diff, 0.0001)

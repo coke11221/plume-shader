@@ -1,12 +1,17 @@
 """Distribution and renderer-contract tests; actual WGSL is checked by Horizon."""
 from pathlib import Path
 import re
+import sys
 import tomllib
 import unittest
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "horizon_lighting"
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from tools.validate import with_defaults
 
 
 class PackContract(unittest.TestCase):
@@ -46,8 +51,8 @@ class PackContract(unittest.TestCase):
         self.assertEqual(self.manifest["shadow"]["distance"], 96.0)
         self.assertNotIn("option", self.manifest["shadow"])
         self.assertIn("reflection", self.manifest)
-        self.assertNotIn("option", self.manifest["reflection"])
-        self.assertEqual(self.manifest["material"].get("coverage"), "pack")
+        self.assertEqual(self.manifest["reflection"].get("option"), "quality_preset")
+        self.assertEqual(self.manifest["material"].get("coverage", "engine"), "engine")
         self.assertEqual(self.manifest["entity"].get("coverage", "engine"), "engine")
         self.assertEqual(self.manifest["frame"].get("fog"), "pack", "Pack owns fog to preserve water's already-fogged background")
         self.assertNotIn("fog", self.manifest["material"])
@@ -79,8 +84,20 @@ class PackContract(unittest.TestCase):
                 written.add(stage["output"])
         self.assertNotIn("output", stages[-1])
 
+    def test_eye_meter_is_view_scoped_and_precedes_bloom(self):
+        resources = {res["name"]: res for res in self.manifest["resource"]}
+        eye = resources["eye_meter"]
+        self.assertEqual((eye["size"], eye["format"], eye["keep"]), ([1, 1], "r32float", "view"))
+        chain = {stage["output"]: i for i, stage in enumerate(self.manifest["post"]) if "output" in stage}
+        self.assertLess(chain["eye_meter"], chain["bloom_source"])
+        meter = self.manifest["post"][chain["eye_meter"]]
+        self.assertEqual(meter["reads"], ["eye_meter_previous"])
+        self.assertIn("eye_meter", self.manifest["post"][-1]["reads"])
+        self.assertEqual(self.manifest["options"][0]["resets"], "view")
+
     def test_every_pack_file_is_referenced_and_pages_reach_all_options(self):
         stages = [self.manifest[k] for k in ("sky", "material", "vertex", "weather", "entity", "tonemap") if k in self.manifest]
+        stages += self.manifest.get("before_world", [])
         stages += self.manifest["post"]
         used = {"horizon-shaders.toml", "LICENSE"}
         used.update(texture["file"] for texture in self.manifest.get("textures", []))
@@ -111,9 +128,18 @@ class PackContract(unittest.TestCase):
             self.assertIn("horizon-shaders.toml", z.namelist())
             source_files = {p.relative_to(PACK).as_posix(): p.read_bytes()
                             for p in PACK.rglob("*") if p.is_file()}
-            self.assertEqual(set(z.namelist()), set(source_files))
+            self.assertCountEqual(z.namelist(), source_files.keys())
             for name, content in source_files.items():
                 self.assertEqual(z.read(name), content, name)
+
+    def test_preset_checks_change_only_the_default_value(self):
+        manifest = (PACK / "horizon-shaders.toml").read_text("utf-8")
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline):
+                original = manifest.replace("\n", newline)
+                self.assertEqual(with_defaults(original, {"quality_preset": "Balanced"}), original)
+                self.assertEqual(with_defaults(original, {"quality_preset": "Ultra"}),
+                                 original.replace('default = "Balanced"', 'default = "Ultra"'))
 
     def test_sunlight_color_is_non_editable_signature_look(self):
         option_ids = {o["id"] for o in self.manifest["options"]}
